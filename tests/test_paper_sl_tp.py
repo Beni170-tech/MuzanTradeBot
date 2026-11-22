@@ -90,7 +90,8 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "BTC", 85.0)
         assert result is not None
-        service.close_position.assert_called_once_with("BTC", 90.0, PaperOrderStatus.STOPPED)
+        # A stop is a conditional market exit: the gap to 85 fills there.
+        service.close_position.assert_called_once_with("BTC", 85.0, PaperOrderStatus.STOPPED)
         service.save_account.assert_called_once()
 
     def test_only_tp_no_sl(self):
@@ -98,7 +99,8 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "BTC", 115.0)
         assert result is not None
-        service.close_position.assert_called_once_with("BTC", 110.0, PaperOrderStatus.TAKEN_PROFIT)
+        # Gapped past the 110 target: the exit fills at the observed price.
+        service.close_position.assert_called_once_with("BTC", 115.0, PaperOrderStatus.TAKEN_PROFIT)
         service.save_account.assert_called_once()
 
     def test_stop_loss_hit_long(self):
@@ -110,7 +112,8 @@ class TestBeforeAnalysisPaperCheck:
         result = _before_analysis_paper_check(service, "BTC", 47000.0)
         assert result is not None
         assert result.symbol == "BTC"
-        service.close_position.assert_called_once_with("BTC", 48000.0, PaperOrderStatus.STOPPED)
+        # Gapped through the 48000 stop: the exit fills at the observed price.
+        service.close_position.assert_called_once_with("BTC", 47000.0, PaperOrderStatus.STOPPED)
         service.save_account.assert_called_once()
 
     def test_stop_loss_at_exact_price_long(self):
@@ -131,7 +134,8 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "BTC", 56000.0)
         assert result is not None
-        service.close_position.assert_called_once_with("BTC", 55000.0, PaperOrderStatus.TAKEN_PROFIT)
+        # Gapped past the 55000 target: the exit fills at the observed price.
+        service.close_position.assert_called_once_with("BTC", 56000.0, PaperOrderStatus.TAKEN_PROFIT)
         service.save_account.assert_called_once()
 
     def test_take_profit_at_exact_price_long(self):
@@ -163,7 +167,7 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "BTC", 45000.0)
         assert result is not None
-        service.close_position.assert_called_once_with("BTC", 48000.0, PaperOrderStatus.STOPPED)
+        service.close_position.assert_called_once_with("BTC", 45000.0, PaperOrderStatus.STOPPED)
 
     def test_short_stop_loss_hit(self):
         order = _make_order(
@@ -173,7 +177,8 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "ETH", 2300.0)
         assert result is not None
-        service.close_position.assert_called_once_with("ETH", 2200.0, PaperOrderStatus.STOPPED)
+        # SHORT stop gapped above the level: fills at the observed price.
+        service.close_position.assert_called_once_with("ETH", 2300.0, PaperOrderStatus.STOPPED)
 
     def test_short_take_profit_hit(self):
         order = _make_order(
@@ -183,7 +188,8 @@ class TestBeforeAnalysisPaperCheck:
         service = _make_service(open_position=order)
         result = _before_analysis_paper_check(service, "SOL", 75.0)
         assert result is not None
-        service.close_position.assert_called_once_with("SOL", 80.0, PaperOrderStatus.TAKEN_PROFIT)
+        # SHORT target gapped below: fills at the observed price.
+        service.close_position.assert_called_once_with("SOL", 75.0, PaperOrderStatus.TAKEN_PROFIT)
 
     def test_symbol_passed_through_unchanged(self):
         # Order has both SL and TP; price (85) is below SL (90) so SL triggers.
@@ -193,7 +199,7 @@ class TestBeforeAnalysisPaperCheck:
         result = _before_analysis_paper_check(service, "btc", 85.0)
         service.get_position.assert_called_once_with("btc")
         service.close_position.assert_called_once_with(
-            "btc", 90.0, PaperOrderStatus.STOPPED
+            "btc", 85.0, PaperOrderStatus.STOPPED
         )
 
     def test_get_position_called_always(self):

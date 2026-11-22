@@ -364,8 +364,10 @@ def before_analysis_paper_check(
 
     Runs BEFORE any new order is placed for the current analysis.
     Only evaluates positions that existed before this /analyze request.
-    If the current price hits the stop loss, close with STOPPED.
-    If the current price hits the take profit, close with TAKEN_PROFIT.
+    If the current price hits the stop loss, close with STOPPED at the
+    observed price but never better than the stop level.
+    If the current price hits the take profit, close with TAKEN_PROFIT at
+    the observed price.
     Stop loss takes priority over take profit (Guardian Mode: protect capital).
     Returns the closed order if a closure happened, else None.
     """
@@ -382,6 +384,39 @@ def before_analysis_paper_check(
     )
 
 
+def _stop_fill_price(
+    side: str, current_price: float, stop_loss: float
+) -> float:
+    """Return the price a triggered stop-loss fills at.
+
+    A stop is a *conditional market* order: once the market has crossed
+    the level the exit happens at the market, so a price that gaps
+    through the stop must be booked at the observed price, not at the
+    untraded level. The fill is never better than the stop:
+
+        - LONG: ``min(current_price, stop_loss)``
+        - SHORT: ``max(current_price, stop_loss)``
+
+    That keeps the accounting conservative in both directions: a gap is
+    booked as the larger loss, while an exact-level touch still fills at
+    the level. Take-profit exits always fill at ``current_price`` (see
+    :func:`paper_position_check`), so a favorable gap is not silently
+    discarded.
+
+    Args:
+        side: The position side, already upper-cased (``"LONG"`` or
+            ``"SHORT"``).
+        current_price: The validated price that triggered the stop.
+        stop_loss: The configured stop-loss level.
+
+    Returns:
+        The fill price for the stop-loss exit.
+    """
+    if side == "LONG":
+        return min(current_price, stop_loss)
+    return max(current_price, stop_loss)
+
+
 def paper_position_check(
     service: PaperTradingService,
     position: PaperOrder,
@@ -396,6 +431,13 @@ def paper_position_check(
     Only ``position`` is marked, evaluated, and (if breached) closed, so
     other positions on the same symbol are untouched. Stop loss takes
     priority over take profit (Guardian Mode: protect capital).
+
+    Exits are filled gap-aware at the observed market price rather than
+    at the trigger level: a stop that the market gapped through fills at
+    the observed price (never better than the stop level), and a target
+    the market gapped past fills at the observed price. Booking the
+    untraded level would understate a gapped loss in the account and in
+    the daily-loss brake that reads it.
 
     Args:
         service: The paper trading service.
@@ -449,21 +491,26 @@ def paper_position_check(
         )
 
     if sl_hit:
-        # Stop loss hit — close at stop loss price (Guardian Mode priority)
+        # Stop loss hit — Guardian Mode priority. The stop is a
+        # conditional market order, so it fills at the observed price
+        # when the market gapped through the level (never better than
+        # the level itself).
         closed_order = close_paper_position_for(
             service,
             position,
-            position.stop_loss,
+            _stop_fill_price(side, current_price, position.stop_loss),
             PaperOrderStatus.STOPPED,
             by_id=by_id,
             symbol=symbol,
         )
     elif tp_hit:
-        # Take profit hit — close at take profit price
+        # Take profit hit — the exit is a market exit at the observed
+        # price, so a gap past the target is booked at the price the
+        # market actually showed.
         closed_order = close_paper_position_for(
             service,
             position,
-            position.take_profit,
+            current_price,
             PaperOrderStatus.TAKEN_PROFIT,
             by_id=by_id,
             symbol=symbol,

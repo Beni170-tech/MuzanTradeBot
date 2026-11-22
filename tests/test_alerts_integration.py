@@ -270,7 +270,11 @@ def test_alert_fires_on_stop_loss_closure(monkeypatch):
     service.close_position.return_value = closed
     alerts = _make_alerts()
 
-    all_text, _ = _run_analyze(monkeypatch, alerts=alerts, service=service)
+    # Mark price exactly at the stop, so the fill is the level itself;
+    # this test is about alert wiring, not the gap-fill arithmetic.
+    all_text, _ = _run_analyze(
+        monkeypatch, alerts=alerts, service=service, trade_price=90.0
+    )
 
     alerts.stop_loss_triggered.assert_awaited_once()
     assert alerts.stop_loss_triggered.await_args.args[0] is closed

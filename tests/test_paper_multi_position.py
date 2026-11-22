@@ -197,7 +197,8 @@ async def test_second_position_stop_loss_does_not_close_first(
     await monitor.monitor_open_positions()
 
     assert stopped.status == PaperOrderStatus.STOPPED
-    assert stopped.exit_price == pytest.approx(99.5)
+    # Gapped through the 99.5 stop: the stop fills at the observed 99.0.
+    assert stopped.exit_price == pytest.approx(99.0)
     assert safe.status == PaperOrderStatus.OPEN
     assert safe.exit_price is None
     assert safe.stop_loss == pytest.approx(90.0)
@@ -226,7 +227,8 @@ async def test_second_position_take_profit_does_not_close_first(
     await monitor.monitor_open_positions()
 
     assert taken.status == PaperOrderStatus.TAKEN_PROFIT
-    assert taken.exit_price == pytest.approx(104.0)
+    # Gapped past the 104.0 target: the exit fills at the observed 105.0.
+    assert taken.exit_price == pytest.approx(105.0)
     assert safe.status == PaperOrderStatus.OPEN
     assert safe.exit_price is None
     assert service.open_positions() == [safe]

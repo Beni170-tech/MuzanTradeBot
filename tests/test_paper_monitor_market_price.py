@@ -171,9 +171,10 @@ async def test_price_below_stop_loss_triggers_stopped_exit(paper_state):
     await monitor.monitor_open_positions()
 
     assert order.status == PaperOrderStatus.STOPPED
-    assert order.exit_price == 90.0
-    assert order.realized_pnl == pytest.approx(-10.0)
-    assert service.summary().current_balance == pytest.approx(990.0)
+    # Gapped through the 90.0 stop: the stop fills at the observed 89.5.
+    assert order.exit_price == 89.5
+    assert order.realized_pnl == pytest.approx(-10.5)
+    assert service.summary().current_balance == pytest.approx(989.5)
     assert alerts.events == [("stop_loss", "BTC", "STOPPED")]
 
 

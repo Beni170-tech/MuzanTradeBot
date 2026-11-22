@@ -118,9 +118,10 @@ async def test_stop_loss_closes_position_while_paused(
     await _monitor(service, alerts, {"BTC": 89.5}).monitor_open_positions()
 
     assert order.status == PaperOrderStatus.STOPPED
-    assert order.exit_price == 90.0
-    assert order.realized_pnl == pytest.approx(-10.0)
-    assert service.summary().current_balance == pytest.approx(990.0)
+    # Gapped through the 90.0 stop: the stop fills at the observed 89.5.
+    assert order.exit_price == 89.5
+    assert order.realized_pnl == pytest.approx(-10.5)
+    assert service.summary().current_balance == pytest.approx(989.5)
     assert service.open_positions() == []
     assert alerts.events == [("stop_loss", "BTC", "STOPPED")]
 
@@ -177,7 +178,7 @@ async def test_monitor_closes_only_the_breached_position_while_paused(
     ).monitor_open_positions()
 
     assert btc.status == PaperOrderStatus.STOPPED
-    assert btc.exit_price == 90.0
+    assert btc.exit_price == 89.5
     assert eth.status == PaperOrderStatus.OPEN
     assert eth.exit_price is None
     assert eth.stop_loss == 80.0

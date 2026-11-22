@@ -216,7 +216,8 @@ def test_quote_is_used_for_existing_position_sltp_check(
     )
 
     assert position.status == PaperOrderStatus.TAKEN_PROFIT
-    assert position.exit_price == pytest.approx(104.0)
+    # Gapped past the 104.0 target: the exit fills at the 105.0 quote.
+    assert position.exit_price == pytest.approx(105.0)
     assert "Paper Order: CLOSED (SL/TP)" in message
 
 
