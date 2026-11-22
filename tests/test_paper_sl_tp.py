@@ -220,7 +220,16 @@ class TestBeforeAnalysisPaperCheck:
         )
         service = _make_service(open_position=order)
         service.close_position.return_value = closed_order
+        # First lookup finds the open position; once it is closed the next
+        # lookup returns None, exactly as PaperTradingService.get_position does.
+        service.get_position.side_effect = [order, None]
         result1 = _before_analysis_paper_check(service, "BTC", 47000.0)
         assert result1 is not None
         assert service.close_position.call_count == 1
-        service.get_position.r
+        assert service.save_account.call_count == 1
+
+        # A second check must be a no-op: nothing left open to close or save.
+        result2 = _before_analysis_paper_check(service, "BTC", 47000.0)
+        assert result2 is None
+        assert service.close_position.call_count == 1
+        assert service.save_account.call_count == 1
