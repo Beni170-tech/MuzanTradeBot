@@ -25,6 +25,7 @@ from telegram_bot.handlers import (
     positions_command,
     history_command,
     close_command,
+    emergency_stop_command,
     pause_command,
     report_command,
     resume_command,
@@ -32,17 +33,21 @@ from telegram_bot.handlers import (
     status_command,
     settings_command,
 )
+from trader.exchange.monitor import TestnetPositionMonitor
 from trader.paper.monitor import PaperPositionMonitor
 
 logger = logging.getLogger(__name__)
 
-# Module-level monitor so it can be referenced by run_bot() for shutdown.
+# Module-level monitors so they can be referenced by run_bot() for shutdown.
 _paper_monitor: PaperPositionMonitor | None = None
+_testnet_monitor: TestnetPositionMonitor | None = None
 
 
 def _monitor_status() -> str:
-    """Report whether the background paper monitor is running."""
-    monitor = _paper_monitor
+    """Report whether the monitor for the active mode is running."""
+    monitor = (
+        _testnet_monitor if settings.is_testnet_mode() else _paper_monitor
+    )
     if monitor is None:
         return "disabled"
     return "running" if monitor.is_running else "stopped"
@@ -105,6 +110,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("positions", positions_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("close", close_command))
+    app.add_handler(CommandHandler("emergency_stop", emergency_stop_command))
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("report", report_command))
     app.add_handler(CommandHandler("pause", pause_command))
@@ -146,51 +152,121 @@ def _build_paper_monitor() -> PaperPositionMonitor | None:
     return monitor
 
 
+def _build_testnet_monitor() -> TestnetPositionMonitor | None:
+    """Build the TESTNET reconciliation monitor when TESTNET is selected.
+
+    Returns None in PAPER mode, when PAPER_TRADING is on (an unsafe
+    combination the configuration check already refuses), or when the
+    interval is not positive. A testnet service that cannot be built (for
+    example missing credentials) leaves the monitor off; commands report
+    that honestly and no paper fallback is used.
+    """
+    if not settings.is_testnet_mode():
+        return None
+    if settings.PAPER_TRADING:
+        logger.error(
+            "TESTNET monitor not started: PAPER_TRADING is true, so the "
+            "configuration is inconsistent."
+        )
+        return None
+
+    interval = settings.TESTNET_MONITOR_INTERVAL_SECONDS
+    if interval <= 0:
+        logger.info(
+            "TESTNET_MONITOR_INTERVAL_SECONDS <= 0; testnet monitor "
+            "disabled."
+        )
+        return None
+
+    from telegram_bot.handlers import _get_alert_manager, _get_testnet_service
+
+    try:
+        service = _get_testnet_service()
+    except Exception:
+        logger.exception(
+            "TESTNET monitor not started: the testnet service could not be "
+            "built. New entries stay blocked until it can be."
+        )
+        return None
+
+    # Reuse the same alert manager and ALERTS_ENABLED gate as every other
+    # alert. Alerts only report what reconciliation already found.
+    alerts = _get_alert_manager()
+    return TestnetPositionMonitor(
+        service, interval_seconds=interval, alert_manager=alerts
+    )
+
+
 async def _start_paper_monitor(application) -> None:
-    """Start the paper monitor from PTB's async post_init hook.
+    """Start the background monitor(s) from PTB's async post_init hook.
 
     PTB calls this on the polling event loop, so the monitor task is
     created on the same loop that serves Telegram updates. If startup
     fails, clear any partial running state before re-raising so the bot
     does not continue with a monitor that appears alive but has no task.
+
+    Only one mode is ever active: in PAPER mode the paper monitor is
+    built and the testnet monitor is None; in TESTNET mode the opposite
+    holds.
     """
     monitor = _paper_monitor
-    if monitor is None:
-        return
-    try:
-        monitor.start()
-    except Exception:
-        monitor.stop()
-        logger.exception(
-            "Paper position monitor failed to start; aborting startup "
-            "rather than running without background position protection."
-        )
-        raise
-    logger.info("Background paper position monitor started.")
+    if monitor is not None:
+        try:
+            monitor.start()
+        except Exception:
+            monitor.stop()
+            logger.exception(
+                "Paper position monitor failed to start; aborting startup "
+                "rather than running without background position protection."
+            )
+            raise
+        logger.info("Background paper position monitor started.")
+
+    testnet = _testnet_monitor
+    if testnet is not None:
+        try:
+            testnet.start()
+        except Exception:
+            testnet.stop()
+            logger.exception(
+                "Testnet position monitor failed to start; aborting "
+                "startup rather than running without background "
+                "reconciliation."
+            )
+            raise
+        logger.info("Background testnet position monitor started.")
 
 
 async def _shutdown_paper_monitor(application) -> None:
-    """Cancel and await the paper monitor from PTB's post_shutdown hook.
+    """Cancel and await the monitors from PTB's post_shutdown hook.
 
     python-telegram-bot calls ``post_shutdown`` while the polling event
     loop is still open and closes the loop only afterwards. Awaiting
     ``aclose()`` here guarantees the monitor task is finished rather than
     left pending for the loop to destroy.
     """
-    if _paper_monitor is None:
-        return
-    try:
-        await _paper_monitor.aclose()
-    except Exception:
-        logger.exception(
-            "Paper position monitor shutdown failed; the monitor task may "
-            "still be pending."
-        )
+    if _paper_monitor is not None:
+        try:
+            await _paper_monitor.aclose()
+        except Exception:
+            logger.exception(
+                "Paper position monitor shutdown failed; the monitor task "
+                "may still be pending."
+            )
+
+    if _testnet_monitor is not None:
+        try:
+            await _testnet_monitor.aclose()
+        except Exception:
+            logger.exception(
+                "Testnet position monitor shutdown failed; the monitor "
+                "task may still be pending."
+            )
 
 
 def run_bot() -> None:
     """Start the Telegram bot with polling."""
-    global _paper_monitor
+    global _paper_monitor, _testnet_monitor
 
     app = build_application()
 
@@ -213,6 +289,18 @@ def run_bot() -> None:
         print(f"  {exc}")
         sys.exit(1)
 
+    # Only one of the two is ever built: _build_testnet_monitor returns
+    # None outside TESTNET mode, and _build_paper_monitor returns None when
+    # PAPER_TRADING is false, which TESTNET requires.
+    try:
+        _testnet_monitor = _build_testnet_monitor()
+    except Exception:
+        logger.exception(
+            "Testnet position monitor could not be built; commands still "
+            "report honestly and nothing falls back to paper."
+        )
+        _testnet_monitor = None
+
     print("Bot application created.")
     print("Starting polling...")
 
@@ -225,5 +313,10 @@ def run_bot() -> None:
         if _paper_monitor is not None:
             _paper_monitor.stop()
             logger.info("Background paper position monitor stopped during shutdown.")
+        if _testnet_monitor is not None:
+            _testnet_monitor.stop()
+            logger.info(
+                "Background testnet position monitor stopped during shutdown."
+            )
 
     print("Polling stopped.")

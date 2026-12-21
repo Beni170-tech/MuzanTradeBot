@@ -13,6 +13,14 @@ per alert event:
     - daily_loss_breaker
     - max_open_positions_reached
 
+TESTNET reconciliation alerts (Task F9):
+
+    - testnet_position_closed
+    - testnet_unprotected_position
+    - testnet_quantity_mismatch
+    - testnet_untracked_position
+    - testnet_entries_blocked
+
 The manager is fail-safe by design: neither message building nor
 delivery may ever raise into the trading flow. A disabled manager
 skips everything, matching the ALERTS_ENABLED=false behavior.
@@ -30,6 +38,11 @@ from alerts.messages import (
     stop_loss_triggered_message,
     take_profit_triggered_message,
     trailing_stop_updated_message,
+    testnet_entries_blocked_message,
+    testnet_position_closed_message,
+    testnet_quantity_mismatch_message,
+    testnet_unprotected_position_message,
+    testnet_untracked_position_message,
     trade_rejected_message,
 )
 from alerts.notifier import NullNotifier, build_notifier_from_settings
@@ -150,6 +163,43 @@ class AlertManager:
     ) -> None:
         """Alert: the maximum open positions limit was reached."""
         text = self._build(max_open_positions_message, result)
+        if text is not None:
+            await self._emit(text)
+
+    # ------------------------------------------------------------------
+    # TESTNET reconciliation events (Task F9)
+    #
+    # These only ever describe what reconciliation already found. They
+    # never place, close, cancel or change anything.
+    # ------------------------------------------------------------------
+
+    async def testnet_position_closed(self, order_id: str) -> None:
+        """Alert: the exchange closed a position the bot still listed."""
+        text = self._build(testnet_position_closed_message, order_id)
+        if text is not None:
+            await self._emit(text)
+
+    async def testnet_unprotected_position(self, order_id: str) -> None:
+        """Alert: an open position has no confirmed protection."""
+        text = self._build(testnet_unprotected_position_message, order_id)
+        if text is not None:
+            await self._emit(text)
+
+    async def testnet_quantity_mismatch(self, order_id: str) -> None:
+        """Alert: a local quantity disagrees with the exchange."""
+        text = self._build(testnet_quantity_mismatch_message, order_id)
+        if text is not None:
+            await self._emit(text)
+
+    async def testnet_untracked_position(self, symbol: str) -> None:
+        """Alert: the exchange holds a position the bot does not track."""
+        text = self._build(testnet_untracked_position_message, symbol)
+        if text is not None:
+            await self._emit(text)
+
+    async def testnet_entries_blocked(self, reason: str) -> None:
+        """Alert: the exchange could not be verified, so entries block."""
+        text = self._build(testnet_entries_blocked_message, reason)
         if text is not None:
             await self._emit(text)
 

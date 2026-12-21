@@ -3,8 +3,12 @@ MuzanTradeBot - Telegram Command Handlers
 All user-facing command logic lives here.
 """
 
+import asyncio
 import logging
+import math
+import threading
 from datetime import datetime
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +25,17 @@ from strategy.parameters import (
 )
 from strategy.trading_policy import TradingPolicy
 from trader.paper.service import PaperTradingService
+from trader.exchange.errors import (
+    EmergencyStopChangedError,
+    ExchangeError,
+    ExchangeStateError,
+)
+from trader.exchange.service import TestnetTradingService
+from trader.exchange.state import (
+    DEFAULT_EXCHANGE_STATE_PATH,
+    ExchangeStateStore,
+)
+from trader.exchange.protection import protection_label
 from trader.paper.order import PaperOrder, PaperOrderStatus
 from trader.paper.order import paper_exit_status, paper_exit_date
 from trader.paper.rules import is_valid_exit_price
@@ -30,6 +45,7 @@ from trader.paper.sizing import (
     resolve_trading_policy,
 )
 from trader.paper.read_model import (
+    CloseRequest,
     CloseRequestError,
     CloseTargetStatus,
     account_view,
@@ -147,6 +163,223 @@ _rate_limit_config = build_rate_limit_config(
 
 # Module-level paper service (lazy-loaded)
 _paper_service: PaperTradingService | None = None
+
+# Module-level testnet service (lazy-loaded). It is only ever built when
+# EXECUTION_MODE=TESTNET, and it never shares state with the paper service.
+_testnet_service: TestnetTradingService | None = None
+
+# Serialises the one-time testnet build. It is a threading lock, not an
+# asyncio one, because the build runs in a worker thread: concurrent first
+# callers must wait for the same backend and the same startup
+# reconciliation instead of creating a second backend.
+_testnet_service_lock = threading.Lock()
+
+# Exchange execution state (testnet only). Deliberately a different file
+# from PAPER_STATE_PATH: a testnet position must never land in the paper
+# account file, and a paper position must never land here.
+EXCHANGE_STATE_PATH = DEFAULT_EXCHANGE_STATE_PATH
+
+
+def _mode_is_testnet() -> bool:
+    """Return True when execution is explicitly configured for TESTNET."""
+    return bool(settings.is_testnet_mode())
+
+
+def _execution_mode_label() -> str:
+    """Return the execution-mode label used in replies and log lines."""
+    return "TESTNET" if _mode_is_testnet() else "PAPER"
+
+
+def _execution_badge() -> str:
+    """Return the short badge that distinguishes PAPER from TESTNET."""
+    return "🧪 TESTNET" if _mode_is_testnet() else "📄"
+
+
+def _mode_noun() -> str:
+    """Return the noun used in reply headings for the active mode.
+
+    PAPER keeps its existing wording exactly; only TESTNET introduces the
+    new labels, so nothing about the paper replies changes.
+    """
+    return "TESTNET" if _mode_is_testnet() else "Paper"
+
+
+def _get_testnet_service() -> TestnetTradingService:
+    """Return the testnet service, building it once on first use.
+
+    The build is serialised by ``_testnet_service_lock``, so concurrent
+    first callers share one backend and one startup reconciliation.
+
+    Raises:
+        ExchangeError: When the testnet backend cannot be configured, for
+            example because credentials are missing. The caller reports
+            that honestly; nothing falls back to paper trading.
+    """
+    global _testnet_service
+    cached = _testnet_service
+    if cached is not None:
+        return cached
+
+    with _testnet_service_lock:
+        if _testnet_service is None:
+            _testnet_service = _build_testnet_service()
+        return _testnet_service
+
+
+def _build_testnet_service() -> TestnetTradingService:
+    """Configure the backend and run its startup reconciliation.
+
+    Startup reconciliation is mandatory: it resolves any entry or close
+    that was in flight when the process stopped, and it verifies each open
+    position's protective orders. When it cannot run, new entries are
+    blocked instead of trading against an unverified account.
+
+    Callers must hold ``_testnet_service_lock``.
+    """
+    from trader.exchange.backend import create_testnet_backend
+    from trader.exchange.errors import ExchangeError
+
+    backend = create_testnet_backend(
+        state_store=ExchangeStateStore(EXCHANGE_STATE_PATH)
+    )
+    try:
+        report = backend.startup_reconcile()
+    except ExchangeError as exc:
+        logger.error(
+            "Testnet startup reconciliation failed; new entries are "
+            "blocked until the exchange can be verified: %s",
+            exc,
+        )
+        backend.block_new_entries("startup_reconcile_failed")
+    else:
+        if report.adopted:
+            logger.info(
+                "Testnet startup reconciliation adopted %d position(s).",
+                len(report.adopted),
+            )
+        if report.untracked_symbols:
+            logger.warning(
+                "Untracked testnet positions were found and NOT adopted: %s.",
+                ", ".join(report.untracked_symbols),
+            )
+        if report.unprotected:
+            logger.warning(
+                "Testnet positions without confirmed protection: %s.",
+                ", ".join(report.unprotected),
+            )
+
+    return TestnetTradingService(backend)
+
+
+def _get_trading_service() -> PaperTradingService | TestnetTradingService:
+    """Return the trading service for the configured execution mode.
+
+    PAPER stays the default. TESTNET is only used when it was explicitly
+    selected; there is no fallback in either direction.
+    """
+    if _mode_is_testnet():
+        return _get_testnet_service()
+    return _get_paper_service()
+
+
+async def _aget_trading_service() -> PaperTradingService | TestnetTradingService:
+    """Return the trading service without blocking the Telegram loop.
+
+    TESTNET builds the backend and runs its startup reconciliation, both of
+    which talk to the exchange over HTTP, so that work runs in a worker
+    thread where ``_get_testnet_service`` can also wait on the build lock.
+    Concurrent first callers therefore share exactly one backend and one
+    startup reconciliation.
+
+    PAPER is unchanged: the paper service is returned directly, exactly as
+    ``_get_trading_service`` does, and nothing is moved off the loop.
+    """
+    if _mode_is_testnet():
+        return await asyncio.to_thread(_get_trading_service)
+    return _get_trading_service()
+
+
+def _service_runs_off_loop(service: object) -> bool:
+    """Return True when this service's reads must run in a worker thread.
+
+    The TESTNET adapter performs wallet-balance HTTP calls and lock-taking
+    backend reads, so its view operations are offloaded from the event
+    loop. PAPER keeps its original synchronous calls.
+    """
+    return (
+        str(getattr(service, "execution_mode", "")).strip().upper()
+        == "TESTNET"
+    )
+
+
+async def _aget_service_read(
+    read: Callable[..., Any],
+    service: PaperTradingService | TestnetTradingService,
+    **kwargs: Any,
+) -> Any:
+    """Run one service read-model builder, off the loop for TESTNET."""
+    if _service_runs_off_loop(service):
+        return await asyncio.to_thread(read, service, **kwargs)
+    return read(service, **kwargs)
+
+
+def _open_position_count(
+    service: PaperTradingService | TestnetTradingService,
+) -> int:
+    """Return the number of open positions in one read."""
+    return len(service.open_positions())
+
+
+def _emergency_lock_snapshot(service: TestnetTradingService) -> tuple[str | None, int]:
+    """Read the emergency lock reason and epoch atomically, off the loop."""
+    return service.backend.emergency_lock_snapshot()
+
+
+def _resume_problems(service: TestnetTradingService, report: Any) -> list[str]:
+    """Return every reason the account is not clean after verification."""
+    backend = service.backend
+    problems: list[str] = []
+    if backend.get_open_positions():
+        problems.append("open positions remain (use /closeall)")
+    if backend.unresolved_submissions():
+        problems.append("unresolved order submissions remain")
+    if backend.symbol_entry_blocks:
+        problems.append("symbol entry blocks remain")
+    if report.unprotected:
+        problems.append("positions without confirmed protection remain")
+    if report.quantity_mismatches:
+        problems.append("quantity mismatches remain")
+    if report.untracked_positions:
+        problems.append(
+            "untracked exchange positions remain: "
+            + ", ".join(report.untracked_symbols)
+        )
+    return problems
+
+
+def _status_service_snapshot(
+    service: PaperTradingService | TestnetTradingService,
+) -> tuple[Any, str | None, int, int]:
+    """Read every service fact /status displays, in one pass.
+
+    The reads are kept together so TESTNET performs one worker operation
+    instead of several separate round trips to the exchange.
+
+    Returns:
+        ``(summary, entries_lock, open_count, closed_count)``.
+    """
+    summary = service.summary()
+    entries_lock = (
+        service.backend.entries_locked_reason
+        if isinstance(service, TestnetTradingService)
+        else None
+    )
+    return (
+        summary,
+        entries_lock,
+        len(service.open_positions()),
+        len(service.closed_positions()),
+    )
 
 
 async def _rate_limited(update: Update) -> bool:
@@ -315,7 +548,7 @@ def _paper_equity_for_sizing() -> float:
     service is resolved here, at call time, so patching
     ``_get_paper_service`` on this module keeps working.
     """
-    return read_paper_equity(_get_paper_service)
+    return read_paper_equity(_get_trading_service)
 
 
 def _resolve_trading_policy(
@@ -328,6 +561,17 @@ def _resolve_trading_policy(
     at call time, so ``PAPER_TRADING`` and monkeypatched seams still
     decide whether and how the account is read.
     """
+    if _mode_is_testnet():
+        # Size a testnet trade from the exchange wallet equity, exactly as
+        # paper mode sizes from the paper account, so the risk budget is
+        # based on the capital actually at risk. An unreadable balance
+        # blocks the trade instead of falling back to a configured value.
+        equity = _paper_equity_for_sizing()
+        if not math.isfinite(equity) or equity <= 0:
+            return None
+        return TradingPolicy.from_settings(
+            settings, balance=equity, strategy=strategy
+        )
     return resolve_trading_policy(
         strategy, settings, _paper_equity_for_sizing
     )
@@ -378,6 +622,10 @@ def _paper_mark_block() -> MarksFreshnessResult | None:
     live settings and the patchable service factory, so the gate order,
     fail-closed behaviour and seam surface are unchanged.
     """
+    if _mode_is_testnet():
+        # Testnet equity comes from the exchange wallet, not from recorded
+        # paper marks, so the paper mark-freshness gate does not apply.
+        return None
     return paper_mark_block(
         paper_trading=settings.PAPER_TRADING,
         monitor_interval_seconds=settings.PAPER_MONITOR_INTERVAL_SECONDS,
@@ -436,7 +684,15 @@ def _format_pnl_label(order: PaperOrder) -> str:
 def _apply_trailing_stop(
     service: PaperTradingService, symbol: str, current_price: float
 ) -> tuple[bool, float | None, float | None] | None:
-    """Apply trailing stop logic to the first open position for a symbol."""
+    """Apply trailing stop logic to the first open position for a symbol.
+
+    Trailing stops are a paper-trading feature. A testnet position is
+    protected by fixed exchange-side stop and target orders, and moving
+    those would require cancelling and re-placing them (a change that can
+    leave the position briefly unprotected), so TESTNET does not trail.
+    """
+    if _mode_is_testnet():
+        return None
     return apply_trailing_stop(
         service, symbol, current_price, state_path=PAPER_STATE_PATH
     )
@@ -476,7 +732,15 @@ def _record_market_mark(position: object, current_price: object) -> bool:
 def _before_analysis_paper_check(
     service: PaperTradingService, symbol: str, current_price: float
 ) -> PaperOrder | None:
-    """Check the first open position for a symbol for SL/TP breach."""
+    """Run the pre-entry position check for the active execution mode.
+
+    In PAPER the bot owns the stop and target and closes on a breach. In
+    TESTNET the exchange owns them, so the bot reconciles its records
+    instead of sending a second closing order.
+    """
+    if isinstance(service, TestnetTradingService):
+        service.reconcile_for_analysis(symbol, current_price)
+        return None
     return before_analysis_paper_check(
         service, symbol, current_price, state_path=PAPER_STATE_PATH
     )
@@ -560,7 +824,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/report - Show the paper performance report (all time, today, "
         "7 days, by symbol)\n"
         "/pause [reason] - Block new paper entries (positions stay open)\n"
-        "/resume - Allow new paper entries again\n"
+        "/emergency_stop - TESTNET only: block all new entries immediately\n"
+        "/resume - Allow new paper entries again (TESTNET: unlock after a "
+        "clean check)\n"
         "/status - Show operational status (pause, monitor, journal)\n"
         "/settings - Show execution mode, limits, access and alerts"
     )
@@ -619,7 +885,29 @@ async def _dispatch_entry_gate_alerts(trade, outcome) -> None:
     )
 
 
-def _format_analysis_message(run: AnalysisRun) -> str:
+def _is_testnet_run() -> bool:
+    """Return True when this reply describes TESTNET execution."""
+    return _mode_is_testnet()
+
+
+def _testnet_rejection_reason(service: TestnetTradingService) -> str:
+    """Return the backend's last refusal reason, or an empty string.
+
+    The reason is a short internal code (for example ``duplicate_order``),
+    never a credential, URL or exchange payload. The caller runs this read
+    through ``_aget_service_read`` so TESTNET never blocks the event loop.
+    """
+    try:
+        backend = service.backend
+    except Exception:
+        return ""
+    reason = getattr(backend, "last_rejection", None)
+    return str(reason) if reason else ""
+
+
+def _format_analysis_message(
+    run: AnalysisRun, testnet_rejection_reason: str = ""
+) -> str:
     """Render the Telegram reply for one /analyze orchestration result.
 
     All message text lives here: the orchestration service returns a
@@ -691,8 +979,12 @@ def _format_analysis_message(run: AnalysisRun) -> str:
         )
     elif run.status is AnalysisStatus.PAPER_PLACED:
         paper_order = run.paper_order
+        if _is_testnet_run():
+            heading = "\n🧪 TESTNET Order: PLACED"
+        else:
+            heading = "\n📄 Paper Order: PLACED"
         message += (
-            f"\n📄 Paper Order: PLACED\n"
+            f"{heading}\n"
             f"   Order ID: {paper_order.order_id}\n"
             f"   Status: {paper_order.status.value}\n"
             f"   Quantity: {paper_order.quantity}\n"
@@ -701,22 +993,57 @@ def _format_analysis_message(run: AnalysisRun) -> str:
             f"   Take Profit: ${paper_order.take_profit:.2f}\n"
             f"   Side: {paper_order.side.value}"
         )
+        if _is_testnet_run():
+            label = protection_label(paper_order)
+            if label == "PROTECTED":
+                message += (
+                    "\n   Protection: PROTECTED (exchange stop + target "
+                    "confirmed)"
+                )
+            else:
+                message += (
+                    f"\n   Protection: {label}\n"
+                    "   ⚠️ Exchange-side stop/target are NOT confirmed.\n"
+                    "   This position is UNPROTECTED; new entries are "
+                    "blocked.\n"
+                    "   Check /positions and the bot logs immediately."
+                )
     elif run.status is AnalysisStatus.PAPER_NOT_PLACED:
-        message += (
-            "\n\n⚠️ Paper Order: NOT PLACED\n"
-            "   No new paper position was opened by this request.\n"
-            "   The paper broker rejected the order (most often because an\n"
-            "   identical position is already open).\n"
-            "   Check /positions before retrying."
-        )
+        if _is_testnet_run():
+            reason = testnet_rejection_reason
+            message += (
+                "\n\n⚠️ TESTNET Order: NOT PLACED\n"
+                "   The exchange backend did not open a position for this\n"
+                "   request. No order is reported as filled.\n"
+                + (f"   Reason: {reason}\n" if reason else "")
+                + "   Check /positions before retrying."
+            )
+        else:
+            message += (
+                "\n\n⚠️ Paper Order: NOT PLACED\n"
+                "   No new paper position was opened by this request.\n"
+                "   The paper broker rejected the order (most often because an\n"
+                "   identical position is already open).\n"
+                "   Check /positions before retrying."
+            )
     elif run.status is AnalysisStatus.PAPER_FAILED:
-        message += (
-            "\n\n❌ Paper Execution Failed\n"
-            "   The paper trading step did not complete.\n"
-            "   No confirmed order is reported as placed.\n"
-            "   Check /positions before retrying; "
-            "see the bot logs for details."
-        )
+        if _is_testnet_run():
+            message += (
+                "\n\n❌ TESTNET Execution Failed\n"
+                "   The exchange step did not complete.\n"
+                "   No confirmed fill is reported as placed.\n"
+                "   An order may still exist on the exchange; /positions "
+                "reconciles\n"
+                "   before reporting. Check the bot logs before retrying."
+            )
+        else:
+            message += (
+                "\n\n❌ Paper Execution Failed\n"
+                "   The paper trading step did not complete.\n"
+                "   No confirmed order is reported as placed.\n"
+                "   Check /positions before retrying; "
+                "see the bot logs for details."
+            )
 
     return message
 
@@ -734,6 +1061,33 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    # In TESTNET, build the backend (and run its startup reconciliation)
+    # before the pipeline asks for the service, so the pipeline's own
+    # synchronous factory calls hit a cached service instead of doing HTTP
+    # on the event loop. If that initialization fails, stop here: letting
+    # the pipeline continue would make its synchronous factory calls retry
+    # the same network initialization on the event loop, and paper trading
+    # must never stand in for the account the operator selected.
+    service: PaperTradingService | TestnetTradingService | None = None
+    if _mode_is_testnet():
+        try:
+            service = await _aget_trading_service()
+        except Exception as exc:
+            logger.error(
+                "Testnet service initialization failed; /analyze stopped "
+                "before analysis: %s",
+                exc,
+                exc_info=True,
+            )
+            await update.message.reply_text(
+                "❌ TESTNET Initialization Failed\n"
+                "   The exchange backend could not be configured or its\n"
+                "   startup reconciliation did not complete.\n"
+                "   No analysis was run and no order was placed.\n"
+                "   Check the bot logs, then retry."
+            )
+            return
+
     # One strategy instance drives analysis and the decision; the risk
     # profile is resolved only after the quote and freshness gates, so
     # paper equity is fresh at the moment sizing happens. Every
@@ -742,17 +1096,18 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     run = await run_analysis_pipeline(
         coin,
         strategy=DEFAULT_STRATEGY_PARAMETERS,
-        paper_trading_enabled=settings.PAPER_TRADING,
+        paper_trading_enabled=settings.PAPER_TRADING or _mode_is_testnet(),
         analyze_coin=analyze_coin,
         current_quote=_current_quote,
         make_decision=make_decision,
         paper_mark_block=_paper_mark_block,
         resolve_trading_policy=_resolve_trading_policy,
+        policy_off_loop=_mode_is_testnet(),
         validate_trade=validate_trade,
         build_trade=build_trade,
         log_trade=log_trade,
         paper_pause_state=_paper_pause_state,
-        paper_service_factory=_get_paper_service,
+        paper_service_factory=_get_trading_service,
         before_analysis_paper_check=_before_analysis_paper_check,
         apply_trailing_stop=_apply_trailing_stop,
         evaluate_entry_gates=evaluate_entry_gates,
@@ -769,7 +1124,15 @@ async def analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         max_exposure_per_symbol=settings.PORTFOLIO_MAX_EXPOSURE_PER_SYMBOL,
     )
 
-    await update.message.reply_text(_format_analysis_message(run))
+    testnet_rejection_reason = ""
+    if service is not None and run.status is AnalysisStatus.PAPER_NOT_PLACED:
+        testnet_rejection_reason = await _aget_service_read(
+            _testnet_rejection_reason, service
+        )
+
+    await update.message.reply_text(
+        _format_analysis_message(run, testnet_rejection_reason)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -809,13 +1172,14 @@ async def paper_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if await _rate_limited(update):
         return
 
-    view = account_view(_get_paper_service())
+    service = await _aget_trading_service()
+    view = await _aget_service_read(account_view, service)
     summary = view.summary
     open_positions = view.open_positions
     closed_positions = view.recent_closed
 
     message = (
-        f"📄 Paper Account Summary\n\n"
+        f"{_execution_badge()} {_mode_noun()} Account Summary\n\n"
         f"Balance: ${summary.current_balance:.2f}\n"
         f"{_equity_display(summary, open_positions)}\n"
         f"Open Positions: {len(open_positions)}\n"
@@ -853,13 +1217,16 @@ async def positions_command(
     if await _rate_limited(update):
         return
 
-    open_positions = open_positions_view(_get_paper_service())
+    service = await _aget_trading_service()
+    open_positions = await _aget_service_read(open_positions_view, service)
 
     if not open_positions:
-        await update.message.reply_text("📭 No open paper positions.")
+        await update.message.reply_text(
+            f"📭 No open {_mode_noun().lower()} positions."
+        )
         return
 
-    message = "📌 Open Paper Positions:\n\n"
+    message = f"📌 Open {_mode_noun()} Positions:\n\n"
     for pos in open_positions:
         message += (
             f"{pos.symbol} {pos.side.value}\n"
@@ -878,14 +1245,17 @@ async def history_command(
     if await _rate_limited(update):
         return
 
-    view = history_view(_get_paper_service())
+    service = await _aget_trading_service()
+    view = await _aget_service_read(history_view, service)
     closed_positions = view.recent_closed
 
     if not closed_positions:
-        await update.message.reply_text("📭 No closed paper trades yet.")
+        await update.message.reply_text(
+            f"📭 No closed {_mode_noun().lower()} trades yet."
+        )
         return
 
-    message = "📜 Closed Paper Trades (most recent first):\n\n"
+    message = f"📜 Closed {_mode_noun()} Trades (most recent first):\n\n"
     for pos in closed_positions:
         label = _format_pnl_label(pos)
         message += (
@@ -963,12 +1333,27 @@ async def close_command(
     symbol = request.symbol
     exit_price = request.exit_price
 
-    service = _get_paper_service()
-    selection = select_close_target(service, request)
+    service = await _aget_trading_service()
+    if isinstance(service, TestnetTradingService):
+        # Positions carry exchange symbols (BTCUSDT) in TESTNET mode, so
+        # the operator-supplied bot symbol is mapped before selection.
+        try:
+            exchange_symbol = service.backend.to_exchange_symbol(symbol)
+        except ValueError:
+            exchange_symbol = symbol
+        request = CloseRequest(
+            symbol=exchange_symbol,
+            exit_price=exit_price,
+            order_id=request.order_id,
+        )
+        symbol = exchange_symbol
+    selection = await _aget_service_read(
+        select_close_target, service, request=request
+    )
 
     if selection.status is CloseTargetStatus.NO_POSITION:
         await update.message.reply_text(
-            f"❌ No open paper position found for {symbol}."
+            f"❌ No open {_mode_noun().lower()} position found for {symbol}."
         )
         return
 
@@ -1001,12 +1386,24 @@ async def close_command(
         return
 
     target = selection.target
-    result = execute_close(
-        service,
-        target,
-        exit_price,
-        PAPER_STATE_PATH,
-    )
+    if isinstance(service, TestnetTradingService):
+        # A testnet close is serialised against reconciliation by the backend
+        # thread lock and performs HTTP; run it in a worker thread so polling
+        # never waits on it.
+        result = await asyncio.to_thread(
+            execute_close,
+            service,
+            target,
+            exit_price,
+            PAPER_STATE_PATH,
+        )
+    else:
+        result = execute_close(
+            service,
+            target,
+            exit_price,
+            PAPER_STATE_PATH,
+        )
 
     if result is None:
         # Rejected without mutation: either the position was no longer
@@ -1027,7 +1424,10 @@ async def close_command(
     new_balance = result.new_balance
 
     if result.persisted:
-        heading = "✅ Position Closed and Saved"
+        if _is_testnet_run():
+            heading = "✅ TESTNET Position Closed and Saved"
+        else:
+            heading = "✅ Position Closed and Saved"
         status_note = ""
     else:
         # The close did happen in memory, but disk still holds the old
@@ -1053,6 +1453,60 @@ async def close_command(
         f"Updated Balance: ${new_balance:.2f}"
     ) + status_note
     await update.message.reply_text(message)
+
+
+async def emergency_stop_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Block all new TESTNET entries until an operator explicitly resumes.
+
+    The lock is persisted in the exchange state and gates the backend
+    itself, so it holds even when /analyze is called directly or the bot
+    restarts. Existing positions keep their exchange-side protection; this
+    command sends no order of any kind.
+    """
+    if await _rate_limited(update):
+        return
+
+    if not _mode_is_testnet():
+        await update.message.reply_text(
+            "🛑 /emergency_stop is TESTNET only.\n\n"
+            "PAPER mode is unchanged; use /pause to block new paper "
+            "entries."
+        )
+        return
+
+    service = await _aget_trading_service()
+    try:
+        # The lock is written to disk under the backend's thread lock, which
+        # reconciliation may hold while it talks to the exchange: never wait
+        # for it on the event loop.
+        await asyncio.to_thread(service.emergency_stop, "operator_emergency_stop")
+    except ExchangeStateError:
+        await update.message.reply_text(
+            "❌ Emergency stop could NOT be saved to disk.\n\n"
+            "It is active for this process only and would be lost on "
+            "restart.\n"
+            "Check the bot logs and retry. No order was sent."
+        )
+        return
+    except ExchangeError:
+        await update.message.reply_text(
+            "❌ Emergency stop could not be applied.\n"
+            "No order was sent. Check the bot logs and retry."
+        )
+        return
+
+    open_count = await _aget_service_read(_open_position_count, service)
+    await update.message.reply_text(
+        "🛑 EMERGENCY STOP ENGAGED\n\n"
+        "New TESTNET entries are blocked immediately and after a restart.\n"
+        f"Open positions: {open_count} (their exchange-side stop and "
+        "target keep working).\n\n"
+        "No order was sent and no position was changed.\n"
+        "/resume unlocks entries only after the exchange verifies the "
+        "account is clean."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1169,7 +1623,8 @@ async def report_command(
     if await _rate_limited(update):
         return
 
-    view = report_view(_get_paper_service())
+    service = await _aget_trading_service()
+    view = await _aget_service_read(report_view, service)
     await update.message.reply_text(format_report_message(view))
 
 
@@ -1189,14 +1644,88 @@ async def pause_command(
         )
         return
 
-    message = "⏸ Paper trading paused: new entries are blocked."
+    message = (
+        f"⏸ {_execution_mode_label()} trading paused: new entries are "
+        "blocked."
+    )
     if state.reason:
         message += f"\nReason: {state.reason}"
-    message += (
-        "\nExisting positions are still monitored; SL/TP, trailing "
-        "stops and /close keep working."
-    )
+    if _mode_is_testnet():
+        message += (
+            "\nExisting positions stay protected by their exchange-side "
+            "stop and target; /close keeps working."
+        )
+    else:
+        message += (
+            "\nExisting positions are still monitored; SL/TP, trailing "
+            "stops and /close keep working."
+        )
     await update.message.reply_text(message)
+
+
+async def _release_testnet_emergency_lock() -> str | None:
+    """Release the operator emergency lock only when the account is clean.
+
+    Returns:
+        A refusal message when the lock must stay in force, or None when
+        there was no lock or it was safely released.
+    """
+    try:
+        service = await _aget_trading_service()
+    except ExchangeError:
+        return (
+            "❌ Resume refused — the testnet backend could not be built, so "
+            "the emergency stop stays in place.\n"
+            "Check the bot logs and the testnet credentials."
+        )
+    backend = service.backend
+    lock_reason, epoch = await _aget_service_read(
+        _emergency_lock_snapshot, service
+    )
+    if lock_reason is None:
+        return None
+
+    # The stop this /resume is about to verify. If the operator engages the
+    # stop again while the exchange check runs, the epoch moves and the newer
+    # stop must not be released by this older verification.
+
+    try:
+        report = await asyncio.to_thread(backend.reconcile_positions)
+    except Exception:
+        logger.exception("Resume refused: the exchange could not be verified.")
+        return (
+            "❌ Resume refused — the exchange could not be verified.\n\n"
+            "The emergency stop stays in place. No order was sent.\n"
+            "Retry once the exchange is reachable."
+        )
+
+    problems = await _aget_service_read(
+        _resume_problems, service, report=report
+    )
+    if problems:
+        return (
+            "❌ Resume refused — the account is not clean.\n\n"
+            + "\n".join(f"• {problem}" for problem in problems)
+            + "\n\nThe emergency stop stays in place. No order was sent."
+        )
+
+    try:
+        await asyncio.to_thread(service.clear_emergency_stop, epoch)
+    except EmergencyStopChangedError:
+        return (
+            "❌ Resume refused — the emergency stop changed while the "
+            "account was being verified.\n\n"
+            "A newer stop was engaged, so the lock stays in place. No order "
+            "was sent.\nRun /resume again if that newer stop should be "
+            "released."
+        )
+    except ExchangeStateError:
+        return (
+            "❌ Resume refused — the emergency stop could not be cleared "
+            "on disk.\n"
+            "Entries stay blocked. Check the bot logs and retry."
+        )
+    return None
 
 
 async def resume_command(
@@ -1205,6 +1734,12 @@ async def resume_command(
     """Allow new paper entries again."""
     if await _rate_limited(update):
         return
+
+    if _mode_is_testnet():
+        denial = await _release_testnet_emergency_lock()
+        if denial is not None:
+            await update.message.reply_text(denial)
+            return
 
     state = clear_pause(PAUSE_STATE_PATH)
     if state is None:
@@ -1215,7 +1750,8 @@ async def resume_command(
         return
 
     await update.message.reply_text(
-        "▶️ Paper trading resumed: new entries are allowed."
+        f"▶️ {_execution_mode_label()} trading resumed: new entries are "
+        "allowed."
     )
 
 
@@ -1226,8 +1762,10 @@ async def status_command(
     if await _rate_limited(update):
         return
 
-    service = _get_paper_service()
-    summary = service.summary()
+    service = await _aget_trading_service()
+    summary, entries_lock, open_count, closed_count = await _aget_service_read(
+        _status_service_snapshot, service
+    )
     message = format_status_message(
         execution_mode=settings.EXECUTION_MODE,
         paper_trading=settings.PAPER_TRADING,
@@ -1235,13 +1773,18 @@ async def status_command(
         authorization=authorization_status(),
         pause=_paper_pause_state(),
         monitor_status=_monitor_status(),
-        monitor_interval=settings.PAPER_MONITOR_INTERVAL_SECONDS,
+        monitor_interval=(
+            settings.TESTNET_MONITOR_INTERVAL_SECONDS
+            if _mode_is_testnet()
+            else settings.PAPER_MONITOR_INTERVAL_SECONDS
+        ),
         balance=summary.current_balance,
-        open_positions=len(service.open_positions()),
-        closed_trades=len(service.closed_positions()),
+        open_positions=open_count,
+        closed_trades=closed_count,
         journal=journal_status(),
         rate_limit_commands=_rate_limit_config.commands_per_window,
         rate_limit_window=_rate_limit_config.window_seconds,
+        entries_lock=entries_lock,
     )
     await update.message.reply_text(message)
 
@@ -1255,8 +1798,10 @@ async def stats_command(
     if await _rate_limited(update):
         return
 
-    view = stats_view(
-        _get_paper_service(),
+    service = await _aget_trading_service()
+    view = await _aget_service_read(
+        stats_view,
+        service,
         portfolio_risk_limit=settings.PORTFOLIO_RISK_LIMIT,
         portfolio_exposure_limit=settings.PORTFOLIO_EXPOSURE_LIMIT,
         daily_loss_limit=settings.PORTFOLIO_DAILY_LOSS_LIMIT,

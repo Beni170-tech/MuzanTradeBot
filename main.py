@@ -48,9 +48,29 @@ def main():
         print("\n[ERROR] Execution mode configuration is not safe to start.")
         print(f"  EXECUTION_MODE: {settings.EXECUTION_MODE}")
         print(f"  PAPER_TRADING: {settings.PAPER_TRADING}")
-        print("  Valid modes: PAPER")
+        print("  Valid modes: PAPER, TESTNET (TESTNET requires PAPER_TRADING=false)")
         print("  Fix EXECUTION_MODE in your .env file (default is PAPER).")
         sys.exit(1)
+
+    if settings.is_testnet_mode():
+        # TESTNET routes the Telegram analysis/close flow to real orders on
+        # the Binance USDⓈ-M Futures testnet. This notice states that plainly
+        # and names the two safety properties an operator must know before
+        # the first order: positions are protected exchange-side, and no
+        # paper trading happens in this mode.
+        print(
+            "[INFO] EXECUTION_MODE=TESTNET: /analyze and /close execute "
+            "orders on the Binance USDⓈ-M Futures TESTNET. Paper trading is "
+            "disabled and its state file is not used."
+        )
+        print(
+            "[INFO] New positions get exchange-side stop-loss and "
+            "take-profit orders; an unconfirmed protection blocks new "
+            "entries."
+        )
+        print(
+            "[INFO] Real-money LIVE execution remains unavailable."
+        )
 
     # Validate Telegram token
     if not settings.TELEGRAM_BOT_TOKEN:

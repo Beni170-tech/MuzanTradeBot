@@ -72,6 +72,7 @@ def format_status_message(
     journal: JournalStatus,
     rate_limit_commands: int,
     rate_limit_window: float,
+    entries_lock: str | None = None,
 ) -> str:
     """Build the operational status message.
 
@@ -89,6 +90,7 @@ def format_status_message(
         journal: The trade journal's health snapshot.
         rate_limit_commands: Commands allowed per window (<= 0 disables).
         rate_limit_window: Window length in seconds.
+        entries_lock: TESTNET operator emergency-stop reason, or None.
 
     Returns:
         The complete status message. It contains no credentials.
@@ -103,6 +105,13 @@ def format_status_message(
     else:
         rate_limit_label = "Disabled"
 
+    entries_line = _entries_status(pause)
+    if entries_lock:
+        entries_line += (
+            f"\n   Emergency stop: {entries_lock}"
+            "\n   Use /resume after the exchange verifies the account."
+        )
+
     message = (
         "\U0001fa7a Operational Status\n\n"
         f"{_SECTION}\n"
@@ -115,7 +124,7 @@ def format_status_message(
         f"{_SECTION}\n"
         "\u23f8 New Entries\n"
         f"{_SECTION}\n"
-        f"{_entries_status(pause)}\n"
+        f"{entries_line}\n"
         f"Monitor: {_monitor_status(monitor_status, monitor_interval)}\n\n"
         f"{_SECTION}\n"
         "\U0001f4c4 Paper Account\n"

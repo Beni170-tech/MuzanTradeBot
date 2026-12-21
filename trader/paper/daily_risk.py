@@ -303,7 +303,7 @@ class DailyRiskManager:
         """Initialize the daily risk manager.
 
         Args:
-            broker: The paper broker to monitor. Its account's closed
+            broker: The execution backend to monitor. Its closed
                 positions supply the realized-PnL history.
             daily_loss_limit: Maximum net realized loss allowed per
                 calendar day. When <= 0, the brake is disabled.
@@ -321,8 +321,31 @@ class DailyRiskManager:
         return datetime.now().strftime("%Y-%m-%d")
 
     def _closed_positions(self) -> "Sequence[PaperOrder]":
-        """The broker's closed-position history."""
-        return self._broker.account.closed_positions
+        """The backend's closed-position history.
+
+        A paper broker exposes its account directly, which stays the
+        primary path so existing behaviour is unchanged. Any other
+        execution backend (the Binance Futures testnet backend) has no
+        paper account, so the ``ExecutionBackend`` query is used instead.
+        An empty history is returned when neither is available: it can
+        only make the brake less eager, never more permissive than a
+        reported loss, and the floating side is handled separately.
+        """
+        account = getattr(self._broker, "account", None)
+        if account is not None:
+            return account.closed_positions
+        getter = getattr(self._broker, "get_closed_positions", None)
+        if not callable(getter):
+            return ()
+        try:
+            return tuple(getter() or ())
+        except Exception:
+            logger.warning(
+                "Could not read closed positions for the daily loss "
+                "brake.",
+                exc_info=True,
+            )
+            return ()
 
     def _open_positions(self) -> "Sequence[PaperOrder] | None":
         """The broker's open positions, or None when it cannot report them.

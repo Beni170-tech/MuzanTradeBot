@@ -6,13 +6,18 @@ A professional Telegram crypto trading assistant built to protect capital first.
 
 MuzanTradeBot is designed to provide automated trading assistance via Telegram with a primary focus on capital preservation and risk management. The bot will execute trades only after passing rigorous safety checks.
 
-## Paper Trading Only
+## Execution Modes
 
-Every execution path in this repository is simulated paper trading. No
-live order is ever placed, and there is no live execution backend:
+PAPER is the default and remains the mode used by the Telegram flow. No
+real-money order is ever placed, and there is no live execution backend:
 
-- `EXECUTION_MODE` accepts only `PAPER`. An unrecognized value is an
-  unsafe configuration and the bot refuses to start.
+- `EXECUTION_MODE=PAPER` (default) runs simulated paper trading. An
+  unrecognized value is an unsafe configuration and the bot refuses to
+  start.
+- `EXECUTION_MODE=TESTNET` explicitly selects the Binance USDⓈ-M Futures
+  **testnet** execution layer and requires `PAPER_TRADING=false`. It
+  talks only to `https://testnet.binancefuture.com`; any other exchange
+  URL is refused. See [Binance Futures Testnet](#binance-futures-testnet).
 - `PAPER_TRADING` remains the runtime switch. A `PAPER_TRADING=true`
   configuration must also use `EXECUTION_MODE=PAPER`.
 - Telegram replies label the results as paper trades, and `/report`
@@ -55,7 +60,7 @@ state but never a token, API key or authorized id.
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | - (required) | Bot token from @BotFather. |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | empty | Authorized user and/or chat ids. Empty locks the bot. |
-| `EXECUTION_MODE` | `PAPER` | Execution backend. Only `PAPER` is valid. |
+| `EXECUTION_MODE` | `PAPER` | Execution backend: `PAPER` (default) or explicit `TESTNET`. |
 | `PAPER_TRADING` | `true` | Runtime paper-trading switch. |
 | `GUARDIAN_MODE` | `true` | Guardian Mode label and safety posture. |
 | `ACCOUNT_BALANCE` | `1000` | Starting balance for a new paper account. |
@@ -68,7 +73,8 @@ state but never a token, API key or authorized id.
 | `PORTFOLIO_MAX_OPEN_POSITIONS` | `3` | Maximum open positions. |
 | `PORTFOLIO_MAX_POSITIONS_PER_SYMBOL` | `1` | Maximum open positions per symbol. |
 | `PORTFOLIO_MAX_EXPOSURE_PER_SYMBOL` | 200% of balance | Maximum notional exposure per symbol. |
-| `PAPER_MONITOR_INTERVAL_SECONDS` | `45` | Background monitor cycle; `<= 0` disables it. |
+| `PAPER_MONITOR_INTERVAL_SECONDS` | `45` | Background paper monitor cycle; `<= 0` disables it. |
+| `TESTNET_MONITOR_INTERVAL_SECONDS` | `45` | TESTNET reconciliation cycle; `<= 0` disables it. Ignored in PAPER. |
 | `TELEGRAM_COMMAND_RATE_LIMIT_PER_WINDOW` | `12` | Commands per chat per window; `<= 0` disables. |
 | `TELEGRAM_COMMAND_RATE_WINDOW_SECONDS` | `10` | Rate-limit window length; `<= 0` disables. |
 | `ALERTS_ENABLED` | `false` | Push-notification master switch. |
@@ -89,7 +95,90 @@ shown above; a malformed or non-finite value (`10O0`, `2%`, `nan`) is a
 configuration error that names the variable and blocks startup, instead
 of silently reverting to a default that would rescale the risk budget.
 Exchange API keys (`BINANCE_*`, `BYBIT_*`, `KRAKEN_*`) may be set for
-future use; no live backend consumes them.
+future use; no live backend consumes them. Testnet execution uses only
+the dedicated `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`
+pair described below.
+
+## Binance Futures Testnet
+
+The exchange layer in `trader/exchange/` implements the Binance USDⓈ-M
+Futures **testnet** only, and the Telegram `/analyze` and `/close` flows
+execute through it when TESTNET is selected:
+
+- Default and explicit selection: `EXECUTION_MODE=PAPER` stays the
+default. `EXECUTION_MODE=TESTNET` plus `PAPER_TRADING=false` builds the
+testnet backend through `create_testnet_backend()` and routes the
+Telegram flow to it. There is no fallback in either direction.
+- Real-money LIVE is unavailable. The client rejects every base URL
+except `https://testnet.binancefuture.com`, and no leverage endpoint is
+implemented.
+- Signing: requests use HMAC SHA256 over the RFC 3986 encoded query with
+a fresh `timestamp` and `recvWindow`; the signature is appended last.
+- Orders: MARKET entry for LONG (`BUY`) and SHORT (`SELL`), reduce-only
+MARKET closes in one-way mode, explicit `positionSide` in hedge mode.
+Quantities are rounded **down** to the symbol's MARKET/LOT step size and
+checked against the minimum, maximum and minimum-notional filters.
+- Verified fills only: a position is recorded only after the exchange
+reports an executed quantity. An unfilled entry is never recorded, a
+still-open entry order is cancelled and blocks further entries, and a
+partial fill opens the position at the quantity that actually filled.
+- Exchange-side protection: once an entry fill is confirmed, the backend
+submits a `STOP_MARKET` and a `TAKE_PROFIT_MARKET` order with
+`closePosition=true` and deterministic client order ids. The position is
+labelled `PROTECTED` only when both are accepted as resting orders. If
+either cannot be confirmed, the position is kept but labelled
+`UNCONFIRMED`, a flatten is attempted, and new entries stay blocked until
+reconciliation confirms protection again. `closePosition` orders can
+never open or reverse a position.
+- Duplicate protection: a deterministic `newClientOrderId` plus a
+submission ledger persisted in `logs/exchange_state.json`. Re-submitting
+the same trade returns `None` without reaching the order endpoint, even
+after a restart. An unknown submission outcome is reconciled by client
+order id before anything else; it is never retried blindly.
+- Background reconciliation: while TESTNET is active, the bot calls the
+  same reconciliation on `TESTNET_MONITOR_INTERVAL_SECONDS` (default 45s),
+  so a position closed by its exchange-side stop or target is recorded,
+  and `/positions`, `/stats` and the risk gates stay current. The
+  monitor never places, closes or cancels an order, and a failed read
+  keeps entries blocked while the loop keeps retrying.
+- Restart recovery: `startup_reconcile()` resolves every in-flight entry
+by client order id, adopts only its own confirmed fills, and re-verifies
+protective orders. Exchange positions the bot does not track are reported
+and **never** adopted automatically.
+- Guardian Mode is mandatory: an unapproved trade, or a backend built
+with `guardian_mode=False`, never sends an order.
+- Failures never fall back to paper or live execution; exchange errors
+surface as errors or an explicit `last_rejection` reason.
+- PAPER and TESTNET are isolated: a testnet close accepts the paper state
+path and ignores it, so no testnet record can enter
+`logs/paper_state.json`, and the two modes never run together.
+- Trailing stops stay a PAPER feature. On TESTNET the fixed exchange-side
+stop and target protect the position; moving them would require
+cancelling and re-placing them, which can leave the position briefly
+unprotected.
+
+Credentials come from `BINANCE_TESTNET_API_KEY` and
+`BINANCE_TESTNET_API_SECRET` (see `.env.example`). They are never
+included in logs, exceptions or Telegram messages. Automated tests use a
+fake HTTP transport and need no credentials or network access.
+
+### What TESTNET looks like in Telegram
+
+- Every reply is labelled: `🧪 TESTNET` for `/analyze`, `/paper`,
+  `/positions`, `/history`, `/close` and `/stats`; PAPER replies keep
+  their `📄` labels. `/status` and `/settings` show the active
+  `EXECUTION_MODE`.
+- All Guardian Mode and risk gates are unchanged: an unapproved trade,
+  a stale or missing quote, the pause control and every portfolio gate
+  run exactly as in PAPER.
+- Sizing uses the testnet **wallet equity** (the same rule PAPER applies
+to paper equity). An unreadable balance blocks the trade.
+- A confirmed placement reports `Protection: PROTECTED` or
+  `Protection: UNCONFIRMED`; the second case states plainly that the
+  position is unprotected and that new entries are blocked.
+- Exchange failures are reported honestly: a failed submission never
+  claims a fill, and an ambiguous outcome tells the operator to check
+  `/positions` rather than retry blindly.
 
 ## Telegram Authorization
 

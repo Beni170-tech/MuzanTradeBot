@@ -11,6 +11,11 @@ alert texts. One builder per alert event:
     - Guardian/risk-limit rejection -> trade_rejected_message
     - Daily loss breaker activation -> daily_loss_breaker_message
     - Max open positions reached    -> max_open_positions_message
+    - TESTNET position closed       -> testnet_position_closed_message
+    - TESTNET position unprotected  -> testnet_unprotected_position_message
+    - TESTNET quantity mismatch     -> testnet_quantity_mismatch_message
+    - TESTNET untracked position    -> testnet_untracked_position_message
+    - TESTNET entries blocked       -> testnet_entries_blocked_message
 
 The builders are pure: they only read attributes from the objects they
 are given and never touch the network, the filesystem, or the broker.
@@ -250,4 +255,100 @@ def max_open_positions_message(result: "MaxOpenPositionsResult") -> str:
         f"Open Positions: {result.current_open_positions} / {result.limit}\n"
         f"The trade was not placed.\n"
         f"Close existing positions to free up open-position capacity."
+    )
+
+
+# ---------------------------------------------------------------------------
+# TESTNET reconciliation alerts
+# ---------------------------------------------------------------------------
+
+def testnet_position_closed_message(order_id: str) -> str:
+    """Build the alert text for a position the exchange closed.
+
+    Args:
+        order_id: The order id closed locally by reconciliation.
+
+    Returns:
+        A Telegram-ready alert message describing the closure.
+    """
+    return (
+        f"✅ TESTNET Position Closed\n\n"
+        f"The exchange no longer holds this position, so it was closed "
+        f"locally at the last recorded mark.\n"
+        f"Order ID: {order_id}"
+    )
+
+
+def testnet_unprotected_position_message(order_id: str) -> str:
+    """Build the alert text for a position with unconfirmed protection.
+
+    Args:
+        order_id: The order id whose exchange-side stop/target is
+            unconfirmed.
+
+    Returns:
+        A Telegram-ready alert message describing the safety block.
+    """
+    return (
+        f"⚠️ TESTNET Position Unprotected\n\n"
+        f"No exchange-side stop loss or take profit is confirmed for "
+        f"this position.\n"
+        f"Its symbol is blocked for new entries.\n"
+        f"Order ID: {order_id}"
+    )
+
+
+def testnet_quantity_mismatch_message(order_id: str) -> str:
+    """Build the alert text for a local/exchange quantity mismatch.
+
+    Args:
+        order_id: The order id whose quantity disagrees with the
+            exchange.
+
+    Returns:
+        A Telegram-ready alert message describing the safety block.
+    """
+    return (
+        f"⚠️ TESTNET Quantity Mismatch\n\n"
+        f"The local size of this position differs from the exchange "
+        f"position size.\n"
+        f"Its symbol is blocked for new entries.\n"
+        f"Order ID: {order_id}"
+    )
+
+
+def testnet_untracked_position_message(symbol: str) -> str:
+    """Build the alert text for an exchange position the bot does not track.
+
+    Args:
+        symbol: The symbol of the untracked exchange position.
+
+    Returns:
+        A Telegram-ready alert message describing the untracked position.
+    """
+    return (
+        f"⚠️ TESTNET Untracked Position\n\n"
+        f"The exchange holds a position on {symbol} that the bot has no "
+        f"record of.\n"
+        f"It is never adopted automatically and its symbol is blocked for "
+        f"new entries."
+    )
+
+
+def testnet_entries_blocked_message(reason: str) -> str:
+    """Build the alert text for TESTNET entries blocked by a failed check.
+
+    Args:
+        reason: The block reason recorded by the backend.
+
+    Returns:
+        A Telegram-ready alert message stating that the exchange could
+        not be verified and entries stay blocked.
+    """
+    return (
+        f"⛔ TESTNET Entries Blocked\n\n"
+        f"The exchange could not be verified.\n"
+        f"Reason: {reason}\n"
+        f"New entries stay blocked until a reconciliation succeeds. No "
+        f"trade was opened, closed or changed."
     )

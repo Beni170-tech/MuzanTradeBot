@@ -18,6 +18,7 @@ paper-trading failure is reported, never treated as success.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
@@ -26,6 +27,19 @@ from typing import Any, Awaitable, Callable
 from trader.paper.order import PaperOrderStatus, paper_exit_status
 
 logger = logging.getLogger(__name__)
+
+
+def _runs_off_loop(service: object) -> bool:
+    """Return True when this service must be driven from a worker thread.
+
+    The TESTNET adapter performs HTTP and takes a thread lock shared with the
+    position monitor, so its calls are offloaded from the event loop. Paper
+    trading keeps its original synchronous calls.
+    """
+    return (
+        str(getattr(service, "execution_mode", "")).strip().upper()
+        == "TESTNET"
+    )
 
 
 class AnalysisStatus(str, Enum):
@@ -98,6 +112,7 @@ async def run_analysis_pipeline(
     make_decision: Callable[..., Any],
     paper_mark_block: Callable[[], Any | None],
     resolve_trading_policy: Callable[[Any], Any | None],
+    policy_off_loop: bool = False,
     validate_trade: Callable[..., Any],
     build_trade: Callable[..., Any],
     log_trade: Callable[..., Any],
@@ -165,8 +180,13 @@ async def run_analysis_pipeline(
     # Paper equity is read here, immediately before sizing, from the same
     # account whose marks were just verified. The strategy instance that
     # produced the signal is carried unchanged, and no fallback balance is
-    # substituted when equity is unavailable.
-    policy = resolve_trading_policy(strategy)
+    # substituted when equity is unavailable. In TESTNET that read is a
+    # wallet HTTP call, so it runs in a worker thread; PAPER keeps its
+    # original synchronous call on the event loop.
+    if policy_off_loop:
+        policy = await asyncio.to_thread(resolve_trading_policy, strategy)
+    else:
+        policy = resolve_trading_policy(strategy)
     if policy is None:
         logger.warning(
             "Paper account equity is unavailable for %s; trade blocked.",
@@ -206,9 +226,17 @@ async def run_analysis_pipeline(
         # Check pre-existing positions for SL/TP breach BEFORE placing
         # any new order. This ensures we never evaluate the order that
         # is about to be opened in this same request.
-        sltp_closed = before_analysis_paper_check(
-            service, trade.symbol, trade.price
-        )
+        if _runs_off_loop(service):
+            # The testnet backend serialises reconciliation and placement
+            # against the monitor with a thread lock and performs HTTP, so it
+            # runs in a worker thread. PAPER keeps its original call.
+            sltp_closed = await asyncio.to_thread(
+                before_analysis_paper_check, service, trade.symbol, trade.price
+            )
+        else:
+            sltp_closed = before_analysis_paper_check(
+                service, trade.symbol, trade.price
+            )
         if sltp_closed is not None:
             # Sprint 9A: push an SL/TP alert (never raises).
             exit_value = paper_exit_status(sltp_closed)
@@ -262,16 +290,34 @@ async def run_analysis_pipeline(
         # rejection, so the reported rule is always the
         # highest-precedence failing gate. A limit that is not
         # configured (<= 0) skips its gate entirely.
-        gate_outcome = evaluate_entry_gates(
-            service.execution_backend(),
-            trade,
-            portfolio_risk_limit=portfolio_risk_limit,
-            portfolio_exposure_limit=portfolio_exposure_limit,
-            daily_loss_limit=daily_loss_limit,
-            max_open_positions=max_open_positions,
-            max_positions_per_symbol=max_positions_per_symbol,
-            max_exposure_per_symbol=max_exposure_per_symbol,
-        )
+        backend = service.execution_backend()
+        if _runs_off_loop(service):
+            # The testnet backend serialises gate reads against placement
+            # and the monitor with a thread lock and performs HTTP, so the
+            # gate runs in a worker thread. PAPER keeps its original call,
+            # with the same inputs and the same failure handling.
+            gate_outcome = await asyncio.to_thread(
+                evaluate_entry_gates,
+                backend,
+                trade,
+                portfolio_risk_limit=portfolio_risk_limit,
+                portfolio_exposure_limit=portfolio_exposure_limit,
+                daily_loss_limit=daily_loss_limit,
+                max_open_positions=max_open_positions,
+                max_positions_per_symbol=max_positions_per_symbol,
+                max_exposure_per_symbol=max_exposure_per_symbol,
+            )
+        else:
+            gate_outcome = evaluate_entry_gates(
+                backend,
+                trade,
+                portfolio_risk_limit=portfolio_risk_limit,
+                portfolio_exposure_limit=portfolio_exposure_limit,
+                daily_loss_limit=daily_loss_limit,
+                max_open_positions=max_open_positions,
+                max_positions_per_symbol=max_positions_per_symbol,
+                max_exposure_per_symbol=max_exposure_per_symbol,
+            )
         if not gate_outcome.allowed:
             # Sprint 9A: push the gate's rejection alerts, in the
             # same order and count as the inline checks used.
@@ -287,7 +333,10 @@ async def run_analysis_pipeline(
             )
 
         # Now place the new trade (if still approved)
-        paper_order = service.place_trade(trade)
+        if _runs_off_loop(service):
+            paper_order = await asyncio.to_thread(service.place_trade, trade)
+        else:
+            paper_order = service.place_trade(trade)
         status = AnalysisStatus.PAPER_NOT_PLACED
         if paper_order is not None:
             service.save_account(state_path)

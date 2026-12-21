@@ -55,6 +55,11 @@ class PaperTradingService:
         service.save_account("paper_state.json")
     """
 
+    #: PAPER owns its stop-loss locally, so the bot's trailing-stop rule
+    #: may move it. A backend whose protective stop lives on the exchange
+    #: must declare False instead; see ``TestnetTradingService``.
+    supports_local_trailing_stop = True
+
     def __init__(self, account: PaperAccount, broker: PaperBroker) -> None:
         """Initialize the service with an existing account and broker.
 

@@ -111,6 +111,16 @@ class Settings:
     BINANCE_API_KEY: str = os.getenv("BINANCE_API_KEY", "")
     BINANCE_API_SECRET: str = os.getenv("BINANCE_API_SECRET", "")
 
+    # Binance USDⓈ-M Futures TESTNET (Task 35)
+    # Dedicated testnet credentials. They are intentionally separate from
+    # BINANCE_API_KEY / BINANCE_API_SECRET so a production key can never be
+    # sent to the testnet (or a testnet key to production). Only the
+    # exchange layer reads these, and only when EXECUTION_MODE=TESTNET.
+    BINANCE_TESTNET_API_KEY: str = os.getenv("BINANCE_TESTNET_API_KEY", "")
+    BINANCE_TESTNET_API_SECRET: str = os.getenv(
+        "BINANCE_TESTNET_API_SECRET", ""
+    )
+
     # Bybit
     BYBIT_API_KEY: str = os.getenv("BYBIT_API_KEY", "")
     BYBIT_API_SECRET: str = os.getenv("BYBIT_API_SECRET", "")
@@ -229,6 +239,16 @@ class Settings:
         "PAPER_MONITOR_INTERVAL_SECONDS", 45.0
     )
 
+    # Background TESTNET Reconciliation Monitor (Task F8)
+    # Interval in seconds between reconciliation cycles for open testnet
+    # positions. It only reuses the existing exchange reconciliation, so
+    # it never places, closes or cancels an order. When <= 0, the testnet
+    # monitor is disabled. The default is 45 seconds, matching the paper
+    # monitor and staying far below Binance testnet rate limits.
+    TESTNET_MONITOR_INTERVAL_SECONDS: float = _env_float(
+        "TESTNET_MONITOR_INTERVAL_SECONDS", 45.0
+    )
+
     # Telegram Command Rate Limiting (Sprint 10A)
     # Maximum number of Telegram commands allowed per chat in each
     # configured window. When <= 0, command rate limiting is disabled
@@ -247,13 +267,19 @@ class Settings:
 
     PAPER_TRADING: bool = os.getenv("PAPER_TRADING", "true").lower() in ("true", "1", "yes")
 
-    # Valid execution modes (Sprint 10.2)
-    _VALID_EXECUTION_MODES = ("PAPER",)
+    # Valid execution modes (Sprint 10.2, extended in Task 35)
+    # PAPER remains the default. TESTNET is the only non-paper mode and must
+    # be selected explicitly; it targets the Binance Futures testnet and is
+    # never treated as live.
+    _VALID_EXECUTION_MODES = ("PAPER", "TESTNET")
+
+    # Non-live exchange testnet modes (Task 35).
+    _TESTNET_EXECUTION_MODES: tuple[str, ...] = ("TESTNET",)
 
     # Live mode registry (Sprint 10.2)
-    # Keep this table small and explicit. Right now it is intentionally empty
-    # because no live mode exists yet. When a live mode is introduced it must
-    # be added here, not inferred from strings.
+    # Keep this table small and explicit. It is intentionally empty: no live
+    # mode exists, so real-money execution stays unavailable. When a live
+    # mode is introduced it must be added here, not inferred from strings.
     _LIVE_EXECUTION_MODES: tuple[str, ...] = ()
 
     # Runtime source of truth for paper trading (Sprint 10.2 safety check).
@@ -269,7 +295,10 @@ class Settings:
         truth.
 
         Current rules:
-        - PAPER_TRADING=True is allowed only with EXECUTION_MODE=PAPER.
+        - PAPER_TRADING=True is allowed only with EXECUTION_MODE=PAPER, so
+          the paper runtime switch can never run against a testnet backend.
+        - PAPER_TRADING=False with EXECUTION_MODE=TESTNET is the explicit
+          testnet configuration. It is still not a live mode.
         - PAPER_TRADING=False is not a live mode. Since no live backend
           exists, a disabled paper config is still treated as safe to start,
           as long as the execution mode itself is valid.
@@ -281,12 +310,11 @@ class Settings:
 
         if cls.PAPER_TRADING:
             # If paper trading is enabled, the only acceptable execution mode
-            # right now is PAPER.
+            # is PAPER.
             return cls.EXECUTION_MODE == "PAPER"
 
-        # PAPER_TRADING=False is currently an "off" configuration. Because
-        # no live mode is implemented, this is not treated as a valid live
-        # execution mode and it never enables live behavior.
+        # PAPER_TRADING=False is currently an "off" configuration. Valid
+        # modes are PAPER and TESTNET; neither enables live behavior.
         return True
 
     @classmethod
@@ -308,6 +336,15 @@ class Settings:
         return cls.EXECUTION_MODE == "PAPER"
 
     @classmethod
+    def is_testnet_mode(cls) -> bool:
+        """Return True when execution is explicitly TESTNET mode.
+
+        TESTNET is not live. It targets the Binance USDⓈ-M Futures testnet
+        and requires dedicated testnet credentials.
+        """
+        return cls.EXECUTION_MODE in cls._TESTNET_EXECUTION_MODES
+
+    @classmethod
     def is_live_mode(cls) -> bool:
         """Return True when execution is explicitly in a live mode.
 
@@ -321,6 +358,7 @@ class Settings:
         """Check if at least one exchange API key is set."""
         return bool(
             cls.BINANCE_API_KEY
+            or cls.BINANCE_TESTNET_API_KEY
             or cls.BYBIT_API_KEY
             or cls.KRAKEN_API_KEY
         )
@@ -480,6 +518,19 @@ def validate_settings() -> list[SettingsIssue]:
         warning(
             "PAPER_MONITOR_INTERVAL_SECONDS",
             "disabled (<= 0); open positions are not monitored in "
+            "the background",
+        )
+
+    testnet_interval = settings.TESTNET_MONITOR_INTERVAL_SECONDS
+    if not _is_finite_number(testnet_interval):
+        error(
+            "TESTNET_MONITOR_INTERVAL_SECONDS",
+            "must be a finite number of seconds",
+        )
+    elif testnet_interval <= 0:
+        warning(
+            "TESTNET_MONITOR_INTERVAL_SECONDS",
+            "disabled (<= 0); testnet positions are not reconciled in "
             "the background",
         )
 

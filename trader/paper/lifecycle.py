@@ -178,6 +178,22 @@ def _position_is_closed(position: object) -> bool:
     return value not in ("PENDING", "OPEN")
 
 
+def supports_local_trailing_stop(service: object) -> bool:
+    """Return True when ``service`` owns its stop-loss locally.
+
+    A backend whose protective stop lives on the exchange declares
+    ``supports_local_trailing_stop = False``. Trailing such a position
+    here would move only the bot's own record while the exchange kept the
+    original protective order, so the position would be reported as
+    protected by a stop the exchange does not hold.
+
+    Anything that does not declare the capability is treated as local,
+    preserving PAPER and the behaviour of legacy services and test
+    doubles.
+    """
+    return bool(getattr(service, "supports_local_trailing_stop", True))
+
+
 def apply_trailing_stop(
     service: PaperTradingService,
     symbol: str,
@@ -225,6 +241,8 @@ def apply_trailing_stop_to_position(
         - Never moves the stop backward.
         - Never modifies take profit.
         - Never touches a position that has already closed.
+        - Never trails a service whose stops are held by the exchange
+          (TESTNET declares ``supports_local_trailing_stop = False``).
         - Activation always saves the paper account so the trailing
           marker and initial risk distance survive a restart. After
           activation, saves only when the stop actually changes.
@@ -246,6 +264,12 @@ def apply_trailing_stop_to_position(
         stop values are provided for reporting.
     """
     if position is None:
+        return None
+
+    # C1: a service that does not own its stops locally must never have
+    # them moved here. TESTNET declares False, so a trailing update can
+    # never leave the local stop differing from the exchange's protection.
+    if not supports_local_trailing_stop(service):
         return None
 
     # Never trail a position that has already exited. The activation path
