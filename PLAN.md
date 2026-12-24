@@ -1,9 +1,10 @@
 # MuzanTradeBot — Current-State Audit and Development Plan
 
 Date: 2026-12-24
-Mode: audit followed by approved Phase 0 state-load hardening
-Branch: `ruflo-migration-recovery`
-HEAD: `115a8c675685c0cc272364ec86a4d566f04f7287`
+Mode: audit followed by approved Phase 0 persistence hardening
+Branch: `agent-work`
+Audit baseline HEAD: `115a8c675685c0cc272364ec86a4d566f04f7287`
+Current HEAD: `1f8ffa22a5a86e5e91144745ff2ceb4d6171cf69` (directory-fsync changes uncommitted)
 Remote baseline: `origin/master` at `0ea7ba860429bb73c2d6cba991a4682a348eb222`
 
 ## 1. Scope of this first pass
@@ -13,20 +14,23 @@ the existing test suite. No project code, configuration, tests, or documentation
 in that first read-only pass except this `PLAN.md`. No commits or pushes were made. The
 pre-existing untracked `.omo/` directory and `HANDOVER.md` were left untouched.
 
-Status update after owner approval (2026-12-24): Phase 0 was approved only for the two
-`ExchangeStateStore.load()` defects described in section 3. Those two defects are fixed and
-covered by regression tests; see section 5. The other original Phase 0 item (directory fsync)
-was not approved in this pass and remains open. No commits or pushes were made.
+Status update after owner approvals (2026-12-24): the first approval covered the two
+`ExchangeStateStore.load()` defects described in section 3. A follow-up approval covered the
+remaining Phase 0 item: directory fsync after `os.replace` in `trader/exchange/state.py`. All
+three approved Phase 0 items are fixed and covered by regression tests; see section 5. No
+commits or pushes were made in the directory-fsync pass.
 
-Test command (Python 3.12 in a disposable environment):
+Initial audit test command (Python 3.12 in a disposable environment):
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 TMPDIR="$RUN_TMP" \
   pytest -q -p no:cacheprovider
 ```
 
-Result: **2510 passed in 11.41s, exit code 0**. No failures, errors or skips were reported.
-The suite has 94 test files and 1694 declared `test_*` functions before parametrization.
+Initial audit result: **2510 passed in 11.41s, exit code 0**. No failures, errors or skips were
+reported. The suite has 94 test files and 1694 declared `test_*` functions before
+parametrization. Final Phase 0 result after the directory-fsync change: **2518 passed in 14.18s,
+exit code 0** (2514 before that change).
 
 No live exchange or market network calls were made. No credentials were read or requested.
 
@@ -138,22 +142,31 @@ empty or contains only whitespace; a missing file still returns an empty
 `tests/test_exchange_execution_safety.py` cover the missing file, empty and whitespace-only
 files, and a missing `version`.
 
-### P1 — OPEN (not approved in this pass): Exchange state writes claim directory fsync but do not perform it
+### P1 — FIXED: Exchange state writes claimed directory fsync but did not perform it
 
-Evidence:
+Initial evidence:
 
-- The module docstring at `trader/exchange/state.py` lines 18-20 says the parent directory
-  is fsynced after the atomic rename.
-- `_atomic_write_text` at lines 79-107 flushes/fsyncs the temporary file and calls
-  `os.replace`, but never opens or fsyncs the parent directory.
+- The module docstring at `trader/exchange/state.py` lines 18-20 said the parent directory
+  was fsynced after the atomic rename.
+- `_atomic_write_text` flushed/fsynced the temporary file and called `os.replace`, but never
+  opened or fsynced the parent directory.
 - By contrast, `trader/paper/storage.py` lines 380-455 implement `_sync_directory` and call
   it after replace; tests in `tests/test_paper_storage_validation.py:570-667` verify that
   ordering.
-- Existing exchange-state tests do not verify directory fsync behavior.
+- Existing exchange-state tests did not verify directory fsync behavior.
 
 Impact: on a forced crash or power loss, the rename may not be durable even though the write
 claims to be atomic and durable. The previous state file can remain after restart, or the
 new file's directory entry can be lost.
+
+Resolution (2026-12-24): `_atomic_write_text` now calls `_sync_directory(path.parent)` from
+`trader/paper/storage.py` immediately after `os.replace`, reusing the same platform guard and
+unsupported-errno allow-list. A genuine directory-fsync failure propagates to
+`ExchangeStateStore.save`, which raises `ExchangeStateError`. Four focused tests in
+`tests/test_exchange_execution_safety.py` cover ordering
+(file-fsync -> replace -> directory-fsync), unsupported-platform skip, unsupported-errno
+tolerance, and real-failure propagation without a leaked temporary file. Full suite after the
+change: **2518 passed, exit code 0**.
 
 ### Historical artifact discrepancies (not counted as open defects)
 
@@ -198,32 +211,30 @@ change is ready.
 
 ### Phase 0 — Fix persistence safety defects (highest priority)
 
-Status (2026-12-24): partially implemented. The owner approved only the two
-`ExchangeStateStore.load()` defects; those are fixed and tested. Directory fsync remains
-open and was not changed in this pass.
+Status (2026-12-24): complete. All three approved Phase 0 defects are fixed and tested. No
+commits or pushes were made in the directory-fsync pass.
 
-Completed (approved subset):
+Completed:
 
 - `ExchangeStateStore.load()` rejects an existing empty or whitespace-only file with
   `ExchangeStateError`; a missing file still returns an empty snapshot.
 - An absent `version` is no longer legal: the loader requires an explicit `version` field
   and rejects its absence with `ExchangeStateError`.
-- Focused regression tests were added in `tests/test_exchange_execution_safety.py` for a
-  missing file (normal first run), empty and whitespace-only files, and a missing `version`.
-- Full suite re-run after the change: **2514 passed, exit code 0** (baseline before the
-  change: 2510 passed).
+- `_atomic_write_text` now fsyncs the parent directory after `os.replace` via
+  `_sync_directory(path.parent)` from `trader/paper/storage.py`, preserving the same platform
+  and unsupported-errno handling as paper-state writes.
+- Focused regression tests in `tests/test_exchange_execution_safety.py` cover a missing file
+  (normal first run), empty and whitespace-only files, a missing `version`, and directory
+  fsync ordering, unsupported-platform skip, unsupported-errno tolerance, and genuine failure
+  propagation with no temporary file left behind.
+- Full suite after Phase 0 changes: **2518 passed, exit code 0** (2514 after the load fixes,
+  2510 initial audit baseline).
 
-Remaining (not approved in this pass):
+Remaining: none for Phase 0.
 
-- Add directory fsync after `os.replace` using the existing paper-storage durability pattern,
-  including platform/unsupported-fsync handling consistent with that module.
-- Add focused tests that a successful save fsyncs the file, replaces, then fsyncs the parent
-  directory, and that directory-fsync failure is surfaced/blocked according to the chosen
-  contract.
-
-Acceptance criteria for the approved subset are met: both documented load failure cases
-raise rather than yielding an empty snapshot, and all 2514 tests pass. Directory-fsync
-ordering and failure tests remain outstanding.
+Acceptance criteria are met: both documented load failure cases raise rather than yielding an
+empty snapshot, exchange state writes fsync the parent directory after replacement with
+paper-storage-compatible fallback handling, and all 2518 tests pass.
 
 ### Phase 1 — Independent safety and security audit
 
@@ -264,6 +275,6 @@ blocks, and follow documented recovery steps without editing state files by hand
 
 ## 6. Approval gate
 
-This first job is complete with this plan. No implementation changes have been made. I will
-wait for owner approval or priority changes before starting Phase 0. No commits, pushes,
-credential requests, or live/testnet orders will be performed without explicit approval.
+The owner-approved Phase 0 work is complete. Phase 1 and later phases have not been started
+and require explicit owner approval. No commits, pushes, credential requests, or live/testnet
+orders will be performed without explicit approval.

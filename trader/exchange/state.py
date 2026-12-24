@@ -32,7 +32,7 @@ from typing import Any, Mapping
 from trader.exchange.errors import ExchangeStateError
 from trader.exchange.protection import ProtectiveOrders
 from trader.paper.order import PaperOrder
-from trader.paper.storage import _dict_to_order, _order_to_dict
+from trader.paper.storage import _dict_to_order, _order_to_dict, _sync_directory
 
 #: Default location of the testnet execution state. It is intentionally a
 #: different file from ``logs/paper_state.json`` so the two modes can never
@@ -80,8 +80,9 @@ def _atomic_write_text(path: Path, payload: str) -> None:
     """Atomically replace ``path`` with ``payload``.
 
     Raises:
-        OSError: When the write, flush, fsync or replace fails. The
-            existing file is left untouched in that case.
+        OSError: When the write, flush, fsync, replace or directory fsync
+            fails. The existing file is left untouched when the replace
+            has not happened.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = -1
@@ -97,6 +98,7 @@ def _atomic_write_text(path: Path, payload: str) -> None:
             os.fsync(handle.fileno())
         os.replace(temp_path, path)
         temp_path = None
+        _sync_directory(path.parent)
     finally:
         if descriptor != -1:
             os.close(descriptor)
@@ -211,8 +213,10 @@ class ExchangeStateStore:
         """Persist ``snapshot`` atomically.
 
         Raises:
-            ExchangeStateError: When the payload cannot be serialized or the
-                file cannot be replaced. The previous file is preserved.
+            ExchangeStateError: When the payload cannot be serialized, the
+                file cannot be replaced, or its rename cannot be made
+                durable. The previous file is preserved when replacement
+                has not happened.
         """
         payload = {
             "version": STATE_VERSION,

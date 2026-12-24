@@ -18,12 +18,18 @@ credentials or network access and no real order is placed.
 from __future__ import annotations
 
 import copy
+import errno
 import json
+import os
+import stat
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import trader.exchange.state as exchange_state
+import trader.paper.storage as paper_storage
 from trader.exchange.auth import BinanceCredentials
 from trader.exchange.backend import BinanceFuturesTestnetBackend
 from trader.exchange.binance_futures import BinanceFuturesTestnetClient
@@ -706,6 +712,112 @@ def test_state_file_without_version_is_rejected(tmp_path):
 
     with pytest.raises(ExchangeStateError, match="has no version"):
         ExchangeStateStore(state_path).load()
+
+
+def _is_directory_fd(fd: int) -> bool:
+    return stat.S_ISDIR(os.fstat(fd).st_mode)
+
+
+def _fail_directory_fsync(
+    monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    real_fsync = exchange_state.os.fsync
+
+    def failing_fsync(fd: int) -> None:
+        if _is_directory_fd(fd):
+            raise error
+        real_fsync(fd)
+
+    monkeypatch.setattr(exchange_state.os, "fsync", failing_fsync)
+
+
+def test_state_save_fsyncs_parent_directory_after_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "exchange_state.json"
+    store = ExchangeStateStore(state_path)
+    snapshot = ExchangeStateSnapshot(submissions={"client-1": "SUBMITTED"})
+    events: list[str] = []
+    real_replace = exchange_state.os.replace
+    real_fsync = exchange_state.os.fsync
+
+    def tracked_replace(src: str | Path, dst: str | Path) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    def tracked_fsync(fd: int) -> None:
+        events.append(
+            "directory-fsync" if _is_directory_fd(fd) else "file-fsync"
+        )
+        real_fsync(fd)
+
+    monkeypatch.setattr(exchange_state.os, "replace", tracked_replace)
+    monkeypatch.setattr(exchange_state.os, "fsync", tracked_fsync)
+
+    store.save(snapshot)
+
+    assert events == ["file-fsync", "replace", "directory-fsync"]
+    assert store.load() == snapshot
+    assert [path.name for path in tmp_path.iterdir()] == [state_path.name]
+
+
+def test_state_save_skips_directory_fsync_when_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "exchange_state.json"
+    store = ExchangeStateStore(state_path)
+    snapshot = ExchangeStateSnapshot(submissions={"client-1": "SUBMITTED"})
+    fsynced_directories: list[bool] = []
+    real_fsync = exchange_state.os.fsync
+
+    def tracking_fsync(fd: int) -> None:
+        fsynced_directories.append(_is_directory_fd(fd))
+        real_fsync(fd)
+
+    monkeypatch.setattr(
+        paper_storage, "_directory_fsync_is_supported", lambda: False
+    )
+    monkeypatch.setattr(exchange_state.os, "fsync", tracking_fsync)
+
+    store.save(snapshot)
+
+    assert fsynced_directories == [False]
+    assert store.load() == snapshot
+
+
+def test_state_save_tolerates_unsupported_directory_fsync_errno(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "exchange_state.json"
+    store = ExchangeStateStore(state_path)
+    snapshot = ExchangeStateSnapshot(submissions={"client-1": "SUBMITTED"})
+    _fail_directory_fsync(
+        monkeypatch,
+        OSError(errno.EINVAL, "directory fsync not supported here"),
+    )
+
+    store.save(snapshot)
+
+    assert store.load() == snapshot
+    assert [path.name for path in tmp_path.iterdir()] == [state_path.name]
+
+
+def test_state_save_reports_real_directory_fsync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "exchange_state.json"
+    store = ExchangeStateStore(state_path)
+    snapshot = ExchangeStateSnapshot(submissions={"client-1": "SUBMITTED"})
+    _fail_directory_fsync(
+        monkeypatch,
+        OSError(errno.EIO, "simulated directory fsync failure"),
+    )
+
+    with pytest.raises(ExchangeStateError, match="could not be written"):
+        store.save(snapshot)
+
+    assert store.load() == snapshot
+    assert [path.name for path in tmp_path.iterdir()] == [state_path.name]
 
 
 def test_unknown_submission_is_adopted_at_startup(tmp_path):
