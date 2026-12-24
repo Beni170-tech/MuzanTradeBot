@@ -175,7 +175,7 @@ class ExchangeStateStore:
                 f"expected {STATE_VERSION}."
             )
         version = data["version"]
-        if version != STATE_VERSION:
+        if type(version) is not int or version != STATE_VERSION:
             raise ExchangeStateError(
                 f"The exchange state file {self._path} has unsupported "
                 f"version {version!r}; expected {STATE_VERSION}."
@@ -257,22 +257,31 @@ class ExchangeStateStore:
 
 
 def _optional_str(value: Any) -> str | None:
-    """Return a non-empty string, or None."""
-    if isinstance(value, str) and value:
-        return value
-    return None
+    """Return a non-empty string, or None for an absent value."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected a non-empty string or null")
+    return value
 
 
 def _string_map(value: Any) -> dict[str, str]:
-    """Validate a mapping of string keys to string values."""
+    """Validate a mapping of non-empty string keys to string values."""
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError("expected a JSON object")
     result: dict[str, str] = {}
     for key, item in value.items():
-        if not isinstance(key, str) or not isinstance(item, str):
-            raise ValueError("expected string keys and values")
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or not isinstance(item, str)
+            or not item.strip()
+        ):
+            raise ValueError(
+                "expected non-empty string keys and values"
+            )
         result[key] = item
     return result
 

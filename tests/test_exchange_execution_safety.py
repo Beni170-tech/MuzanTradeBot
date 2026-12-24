@@ -714,6 +714,88 @@ def test_state_file_without_version_is_rejected(tmp_path):
         ExchangeStateStore(state_path).load()
 
 
+@pytest.mark.parametrize("version", [True, 1.0])
+def test_state_file_with_non_integer_version_is_rejected(tmp_path, version):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"version": version}), encoding="utf-8"
+    )
+
+    with pytest.raises(ExchangeStateError, match="unsupported version"):
+        ExchangeStateStore(state_path).load()
+
+
+@pytest.mark.parametrize(
+    "field", ["entries_blocked_reason", "entries_locked_reason"]
+)
+@pytest.mark.parametrize("value", [123, True, "", "   ", [], {}])
+def test_malformed_state_safety_reason_is_rejected(tmp_path, field, value):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"version": 1, field: value}), encoding="utf-8"
+    )
+
+    with pytest.raises(ExchangeStateError, match="invalid"):
+        ExchangeStateStore(state_path).load()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"symbol_blocks": {"BTCUSDT": ""}},
+        {"submissions": {"": "SUBMITTED"}},
+        {"pending_close": {"1001": "  "}},
+    ],
+)
+def test_malformed_state_string_maps_are_rejected(tmp_path, payload):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"version": 1, **payload}), encoding="utf-8"
+    )
+
+    with pytest.raises(ExchangeStateError, match="invalid"):
+        ExchangeStateStore(state_path).load()
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"status": "PROTECTED", "stop_order_id": "1001"},
+        {"status": "PROTECTED", "stop_order_id": 0},
+        {"status": "PROTECTED", "take_profit_order_id": True},
+        {"status": "PROTECTED", "stop_client_order_id": ""},
+        {"status": "PROTECTED", "stop_price": "100"},
+        {"status": "PROTECTED", "take_profit_price": True},
+        {"status": "PROTECTED", "notes": "not-a-list"},
+        {"status": "PROTECTED", "notes": [1]},
+        {"status": "NOT_A_STATUS"},
+    ],
+)
+def test_malformed_persisted_protection_record_blocks_startup(
+    tmp_path, record
+):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"version": 1, "protection": {"1001": record}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ExchangeStateError, match="invalid"):
+        ExchangeStateStore(state_path).load()
+
+
+def test_persisted_protection_record_allows_absent_optional_fields(tmp_path):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"version": 1, "protection": {"1001": {"status": "PENDING"}}}),
+        encoding="utf-8",
+    )
+
+    snapshot = ExchangeStateStore(state_path).load()
+
+    assert snapshot.protection["1001"].status is ProtectionStatus.PENDING
+
+
 def _is_directory_fd(fd: int) -> bool:
     return stat.S_ISDIR(os.fstat(fd).st_mode)
 

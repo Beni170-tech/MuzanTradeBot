@@ -1,0 +1,94 @@
+STATUS: ALL OWNER-DOABLE PHASES COMPLETE (PHASE 2 REMAINS NEEDS OWNER)
+
+Date: 2026-12-24
+Repository: /workspaces/MuzanTradeBot
+Base HEAD: 01b9672 (Phase 0: fsync exchange state directory)
+Working tree: Phase 1/3/4 changes are present and UNCOMMITTED. No commits or
+pushes were made.
+
+COMPLETED
+---------
+Phase 1 - safety/security audit and fixes
+- trader/exchange/state.py: malformed safety reasons, empty string-map keys or
+  values and non-integer state versions now fail closed with ExchangeStateError.
+- trader/exchange/protection.py: persisted protective-order records now reject
+  blank strings, malformed/zero/boolean ids, non-finite/non-numeric prices and
+  invalid notes instead of coercing them to defaults.
+- trader/exchange/binance_futures.py: malformed 2xx order/algo responses become
+  OrderOutcomeUnknownError with client order id; malformed lists/records become
+  ExchangeTransportError without silently skipping entries; strict server-time,
+  position-mode, base-URL port and cancellation identity validation added.
+- Focused regression tests were added in:
+  tests/test_exchange_execution_safety.py
+  tests/test_binance_futures_client.py
+  tests/test_binance_algo_orders.py
+- No unresolved high-severity credential or order-safety finding was identified
+  in this pass.
+
+Phase 3 - market data and strategy validation
+- Reviewed CoinGecko failure handling: 10-second timeout, one attempt per
+  request, no cache, no automatic retry; failed current/historical data is not
+  replaced by stale or entry prices.
+- Added focused tests in tests/test_analyzer.py and
+  tests/test_market_history.py for rate-limited current price (no price, no
+  retry), rate-limited analysis (WAIT/confidence 0, no retry), and no caching
+  between historical requests.
+- Reproducible evidence written to artifacts/PHASE3_VALIDATION.md with exact
+  command, cost assumptions, captured 721-bar windows, full backtests and
+  chronological out-of-sample results for BTC/ETH/SOL (240/180/180 bars,
+  24-bar embargoes). The artifact explicitly notes the short sample, small
+  per-period trade counts, negative BTC/ETH test periods, and does not claim
+  profitability.
+- A live request burst produced HTTP 429 during validation; spaced requests
+  later succeeded for all three symbols.
+
+Phase 4 - operational readiness
+- Added .github/workflows/tests.yml: Python 3.12 GitHub Actions test workflow
+  for push/pull_request, read-only contents permission, pip caching keyed to
+  requirements files, full pytest command.
+- Added docs/OPERATIONS.md: deployment, PAPER-default/TESTNET-isolation
+  guidance, operator checks via /settings, /status, /report and /ping,
+  health/monitor expectations, market-data and exchange failure handling,
+  recovery-runbook link, and release/rollback checklist.
+- Updated README.md with the operations guide link, CI reference, and market
+  data failure/no-cache/no-retry behavior.
+- PAPER remains the default; no live execution was added; TESTNET remains
+  explicit and isolated.
+- Updated PLAN.md with completion status, findings, evidence and remaining
+  owner-gated Phase 2.
+
+VERIFICATION
+------------
+- Full suite: PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
+  -> 2567 passed in 11.81s, exit code 0.
+- Focused analyzer/history and exchange-safety/client tests (five modules):
+  240 passed in 1.75s (the three exchange modules alone: 184 passed before
+  Phase 3 test additions).
+- Test workflow YAML parsed with PyYAML; expected job, Python version,
+  permissions and steps verified.
+- Linked documentation targets exist: docs/OPERATIONS.md and
+  artifacts/EXCHANGE_RECOVERY_RUNBOOK.md.
+- git diff --check passed with no whitespace errors.
+
+NEEDS OWNER / UNVERIFIED
+------------------------
+- Phase 2 real TESTNET verification was NOT started. It requires explicit owner
+  approval, owner-provided local testnet configuration and dedicated testnet
+  credentials. No credentials were requested. Verify a minimal entry,
+  protective-order placement, restart reconciliation, close, monitor cycle and
+  emergency-stop behavior against the real testnet before production confidence.
+- GitHub Actions workflow execution is unverified until an authorized
+  commit/push causes it to run remotely.
+- No lint/type-check gate was added beyond pytest CI; no lint/type-check
+  configuration exists in the repository.
+- No live profitability claim is made; the 30-day sample is insufficient.
+
+DELIVERABLE LOCATIONS
+---------------------
+- PLAN.md (updated plan/status)
+- DONE.txt (this file)
+- artifacts/PHASE3_VALIDATION.md
+- docs/OPERATIONS.md
+- .github/workflows/tests.yml
+
+NO COMMITS OR PUSHES PERFORMED.

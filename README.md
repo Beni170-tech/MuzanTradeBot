@@ -347,6 +347,14 @@ reported through `/status` (`Last Error`), never raised: a broken
 journal cannot block an `/analyze` reply or look like a placed trade.
 `/status` shows the path, size, backup count and last write time.
 
+## Operations and Release Checks
+
+See [docs/OPERATIONS.md](docs/OPERATIONS.md) for deployment, operator
+verification with `/settings`, `/status` and `/report`, monitoring/health
+expectations, failure handling, recovery-runbook links and the release
+checklist. The repository also runs its test suite in GitHub Actions via
+`.github/workflows/tests.yml`.
+
 ## Testing
 
 ```bash
@@ -396,6 +404,28 @@ application's `post_shutdown` hook while the event loop is still open.
 
 All monitoring actions remain simulated paper-trading operations. No live
 orders are placed.
+
+## Market Data Failure Handling
+
+CoinGecko requests use a 10-second timeout and make one attempt. There
+is no local price or history cache and no automatic retry: failed data
+is reported as unavailable and is never replaced with an entry price,
+an older cached value or another symbol's data.
+
+- If the monitor cannot fetch a valid positive current price for a
+  position, it skips that position for the cycle and tries again on the
+  next cycle. It does not use the entry price or a stale mark as a fresh
+  exit price.
+- `/analyze` uses one fresh simple-price quote for execution pricing; if
+  that quote is unavailable, no trade is placed. If the historical
+  candle request fails, `/analyze` returns its unavailable placeholder
+  with signal `WAIT` and confidence `0`.
+- Historical backtests report provider errors, including HTTP 429 rate
+  limits, instead of substituting candles. Wait before retrying a
+  rate-limited request and avoid request bursts.
+
+These failures do not modify the paper account or exchange state. See
+[docs/OPERATIONS.md](docs/OPERATIONS.md) for operator checks.
 
 ## Paper Position Marks, Equity and the Open-Position Cap
 

@@ -106,6 +106,35 @@ def test_supported_coin_request_uses_existing_endpoint(monkeypatch):
     assert calls[0][1] == 10
 
 
+def test_historical_responses_are_not_cached_between_calls(monkeypatch):
+    responses = iter(
+        [
+            _FakeResponse(_payload(
+                [[_millis(0), 100.0]],
+                [[_millis(0), 10.0]],
+            )),
+            _FakeResponse(_payload(
+                [[_millis(0), 200.0]],
+                [[_millis(0), 20.0]],
+            )),
+        ]
+    )
+    calls = []
+
+    def fake_urlopen(url, timeout):
+        calls.append(url)
+        return next(responses)
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", fake_urlopen)
+
+    first = analyzer.fetch_historical_bars("BTC")
+    second = analyzer.fetch_historical_bars("BTC")
+
+    assert len(calls) == 2
+    assert first[0].close == 100.0
+    assert second[0].close == 200.0
+
+
 @pytest.mark.parametrize("symbol", ["XRP", "", "   ", None, 42])
 def test_unsupported_or_invalid_symbol_is_rejected(monkeypatch, symbol):
     _install_response(monkeypatch, {})

@@ -30,6 +30,7 @@ from trader.exchange.errors import (
 )
 from trader.exchange.models import ExchangeOrder, ProtectiveOrderRequest
 from trader.exchange.protection import ProtectionStatus
+from trader.exchange.transport import HttpResponse
 from trader.paper.order import PaperOrderStatus
 
 
@@ -252,6 +253,79 @@ def test_algo_cancellation_without_success_code_is_an_error():
     transport = _RefusingTransport()
     with pytest.raises(ExchangeAPIError):
         _client(transport).cancel_protective_order(
+            "BTCUSDT", algo_id=1
+        )
+
+
+def test_algo_cancellation_rejects_an_empty_success_body():
+    class _EmptyBodyTransport(RecordsTransport):
+        def request(self, method, url, params, headers, timeout):
+            if method == "DELETE" and url.endswith("/fapi/v1/algoOrder"):
+                return HttpResponse(status=200, body="")
+            return super().request(method, url, params, headers, timeout)
+
+    with pytest.raises(ExchangeTransportError, match="no algo cancellation payload"):
+        _client(_EmptyBodyTransport()).cancel_protective_order(
+            "BTCUSDT", client_algo_id="MTB-SL-CANCEL"
+        )
+
+
+def test_algo_cancellation_requires_positive_confirmation():
+    class _UnconfirmedTransport(RecordsTransport):
+        def request(self, method, url, params, headers, timeout):
+            if method == "DELETE" and url.endswith("/fapi/v1/algoOrder"):
+                from tests.test_exchange_execution_safety import _response
+
+                return _response({"msg": "success"})
+            return super().request(method, url, params, headers, timeout)
+
+    with pytest.raises(ExchangeTransportError, match="positively confirm"):
+        _client(_UnconfirmedTransport()).cancel_protective_order(
+            "BTCUSDT", client_algo_id="MTB-SL-CANCEL"
+        )
+
+
+def test_algo_cancellation_success_code_without_identity_is_rejected():
+    class _CodeOnlyTransport(RecordsTransport):
+        def request(self, method, url, params, headers, timeout):
+            if method == "DELETE" and url.endswith("/fapi/v1/algoOrder"):
+                from tests.test_exchange_execution_safety import _response
+
+                return _response({"code": "200", "msg": "success"})
+            return super().request(method, url, params, headers, timeout)
+
+    with pytest.raises(ExchangeTransportError, match="positively confirm"):
+        _client(_CodeOnlyTransport()).cancel_protective_order(
+            "BTCUSDT", client_algo_id="MTB-SL-CANCEL"
+        )
+
+
+def test_algo_cancellation_rejects_a_mismatched_exchange_id():
+    class _MismatchedTransport(RecordsTransport):
+        def request(self, method, url, params, headers, timeout):
+            if method == "DELETE" and url.endswith("/fapi/v1/algoOrder"):
+                from tests.test_exchange_execution_safety import _response
+
+                return _response({"code": "200", "algoId": 999, "msg": "success"})
+            return super().request(method, url, params, headers, timeout)
+
+    with pytest.raises(ExchangeTransportError, match="positively confirm"):
+        _client(_MismatchedTransport()).cancel_protective_order(
+            "BTCUSDT", algo_id=1
+        )
+
+
+def test_algo_cancellation_rejects_an_unreadable_id():
+    class _UnreadableTransport(RecordsTransport):
+        def request(self, method, url, params, headers, timeout):
+            if method == "DELETE" and url.endswith("/fapi/v1/algoOrder"):
+                from tests.test_exchange_execution_safety import _response
+
+                return _response({"code": "200", "algoId": {"bad": 1}})
+            return super().request(method, url, params, headers, timeout)
+
+    with pytest.raises(ExchangeTransportError, match="unreadable algo cancellation"):
+        _client(_UnreadableTransport()).cancel_protective_order(
             "BTCUSDT", algo_id=1
         )
 

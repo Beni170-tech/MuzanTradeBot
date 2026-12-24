@@ -4,7 +4,9 @@ Date: 2026-12-24
 Mode: audit followed by approved Phase 0 persistence hardening
 Branch: `agent-work`
 Audit baseline HEAD: `115a8c675685c0cc272364ec86a4d566f04f7287`
-Current HEAD: `1f8ffa22a5a86e5e91144745ff2ceb4d6171cf69` (directory-fsync changes uncommitted)
+Current HEAD: `01b9672` (`Phase 0: fsync exchange state directory`); Phase 1,
+Phase 3 and Phase 4 changes remain uncommitted in the working tree as of
+2026-12-24.
 Remote baseline: `origin/master` at `0ea7ba860429bb73c2d6cba991a4682a348eb222`
 
 ## 1. Scope of this first pass
@@ -18,7 +20,13 @@ Status update after owner approvals (2026-12-24): the first approval covered the
 `ExchangeStateStore.load()` defects described in section 3. A follow-up approval covered the
 remaining Phase 0 item: directory fsync after `os.replace` in `trader/exchange/state.py`. All
 three approved Phase 0 items are fixed and covered by regression tests; see section 5. No
-commits or pushes were made in the directory-fsync pass.
+commits or pushes were made in these later passes.
+
+Status update after owner continuation (2026-12-24): the owner instructed the agent to
+continue with next steps. Phases 1, 3 and 4 have since been completed in the working tree; Phase
+2 (real TESTNET verification) remains blocked pending explicit owner approval, local testnet
+configuration and owner-provided credentials. The working tree changes have not been committed
+or pushed.
 
 Initial audit test command (Python 3.12 in a disposable environment):
 
@@ -188,20 +196,25 @@ to the unverified real-TESTNET limitation in section 4.
 
 1. **No real TESTNET exercise.** All exchange tests use fake transports. Real Binance
    Futures testnet behavior, actual Algo Service responses, server-side symbol filters,
-   rate limits, and live timing have not been verified. This is the main gap between the
-   passing suite and production confidence. Any future testnet validation requires an owner
+   rate limits, and live timing have not been verified. This is the main gap between
+   the passing suite and production confidence. Any future testnet validation requires an owner
    decision and owner-provided testnet credentials; never ask for or commit secrets.
-2. **No live-money execution.** This appears intentional. Live trading requires explicit
-   owner authorization and is not implemented.
-3. **No CI or lint gate.** There is no `.github/` workflow, lint configuration, or static
-   type-check configuration in the repository. The suite passes locally but is not enforced
-   automatically.
-4. **Strategy evidence.** Backtest mechanics and unit tests pass, but there is no proof of
-   live profitability or edge robustness. Any performance claims require documented
-   out-of-sample evidence and realistic cost assumptions.
-5. **Network integration.** CoinGecko and Binance network failure behavior is exercised
-   through fakes; real endpoint availability, rate limits, and response drift still need
-   controlled verification when the owner authorizes it.
+2. **No live-money execution.** This appears intentional. Live trading requires explicit owner
+   authorization and is not implemented.
+3. **CI test enforcement added; lint/type-check gate not added.** The new
+   `.github/workflows/tests.yml` runs the full pytest suite on Python 3.12 for pushes and pull
+   requests. No lint or static type-check configuration was added because none is currently
+   configured and none was required for this pass.
+4. **Strategy evidence is limited, not proof of profitability.** A reproducible live CoinGecko
+   validation run for BTC, ETH and SOL is recorded in `artifacts/PHASE3_VALIDATION.md` using
+   30-day hourly data, explicit fee/slippage assumptions, and 240/180/180-bar development,
+   validation and test periods with 24-bar embargoes. The samples remain short, per-period
+   trade counts are small, and BTC/ETH test periods were negative after costs. No parameter
+   optimization was performed; the results do not establish a robust live edge.
+5. **Network integration is only partly exercised live.** CoinGecko GET requests were exercised
+   during the Phase 3 validation, including an observed HTTP 429 rate limit; failure handling
+   is covered by focused tests. Binance testnet behavior is still exercised only through
+   fakes/unit tests.
 
 ## 5. Proposed development plan (subject to owner approval)
 
@@ -238,15 +251,42 @@ paper-storage-compatible fallback handling, and all 2518 tests pass.
 
 ### Phase 1 — Independent safety and security audit
 
+Status (2026-12-24): complete for the owner-doable audit and fixes. No unresolved high-severity
+credential or order-safety finding remains in the reviewed code.
+
 Scope: review credential handling/logging, request signing, path/state validation, fail-closed
 behavior of every persisted state file, Telegram authorization/rate-limit boundaries, and
 error paths that could cause duplicate or unprotected orders. Produce a findings report with
 severity and concrete reproduction evidence. Fix confirmed issues only after review.
 
-Acceptance criteria: no unresolved high-severity credential or order-safety finding; every
-accepted fix has regression tests and a passing full suite.
+Findings fixed with regression tests:
+
+- `trader/exchange/state.py`: persisted `entries_blocked_reason` / `entries_locked_reason`
+  and `_string_map()` fields could silently coerce malformed values to absent/blank; they now
+  reject non-string, blank and malformed values. `version` now requires an exact integer (a
+  boolean or string `"1"` cannot pass as the state version). `_optional_str()` is strict for
+  absent (`null`) versus malformed present values.
+- `trader/exchange/protection.py`: `ProtectiveOrders.from_record()` now validates notes as a
+  list of strings and parses ids, prices and strings strictly instead of coercing malformed
+  persisted protection details to `None`/defaults.
+- `trader/exchange/binance_futures.py`: malformed successful order/algo responses now map to
+  `OrderOutcomeUnknownError` with the client order id rather than leaking raw parsing errors;
+  malformed list entries or record payloads now raise `ExchangeTransportError` instead of
+  being silently skipped; server time, position mode and ids are strictly validated; base
+  URLs with an explicit port or malformed authority are rejected.
+- `trader/exchange/binance_futures.py`: `cancel_protective_order()` validates requested ids
+  and requires the response to echo the exact requested `algoId` or `clientAlgoId` (an empty
+  echoed `clientAlgoId` is accepted only as an absent optional field), rather than accepting
+  an unconfirmed success code.
+
+Acceptance criteria are met: no unresolved high-severity credential or order-safety finding
+was identified in this pass, every accepted fix has focused regression tests, and the full
+suite passed at **2567 passed** (184 focused tests in the three affected test modules;
+three additional analyzer/market-history tests were added in Phase 3).
 
 ### Phase 2 — Controlled TESTNET verification (owner decision required)
+
+Status: **NEEDS OWNER** — not started. This is the only unfinished phase.
 
 Only after explicit owner approval and with the owner's own local testnet configuration:
 verify a minimal entry, protective-order placement, restart reconciliation, close, monitor
@@ -256,25 +296,46 @@ not request keys.
 
 ### Phase 3 — Data and strategy validation
 
-Review CoinGecko request handling (failure, retry, stale data) and produce reproducible
-backtest/out-of-sample evidence for the trading policy. Do not claim profitability without
-documented results. Address any identified gaps with focused tests.
+Status (2026-12-24): complete.
 
 Acceptance criteria: documented failure modes and validation results, with reproducible
 commands and no unsupported performance claims.
 
+- CoinGecko handling reviewed: current-quote and historical requests use a 10-second timeout,
+  one attempt, no cache and no automatic retry; failures fail closed rather than substituting
+  stale or entry prices. An observed real HTTP 429 during the validation run was recorded as
+  public rate limiting and the successful run was spaced to avoid bursts.
+- Added focused tests in `tests/test_analyzer.py` and `tests/test_market_history.py` pinning
+  rate-limited current quote -> no price without retry, rate-limited analysis -> `WAIT`
+  confidence `0` without retry, and historical responses not cached between calls.
+- Reproducible validation evidence for BTC/ETH/SOL is in
+  `artifacts/PHASE3_VALIDATION.md`: exact command, captured 721-bar windows, fee/slippage
+  assumptions, full backtests and chronological out-of-sample results (240/180/180 bars with
+  24-bar embargoes). The artifact explicitly notes the short sample, small per-period trade
+  counts and negative BTC/ETH test periods, and makes no profitability claim.
+
 ### Phase 4 — Operational readiness
 
-Add only what is justified by owner needs: CI test enforcement, lint/type-check configuration
-if desired, operator deployment/runbook details, monitoring/health expectations, and release
-checklist. Keep PAPER as the default and preserve all explicit approval gates for live or
-testnet execution.
+Status (2026-12-24): complete.
 
 Acceptance criteria: an operator can verify configuration, run the suite, understand active
 blocks, and follow documented recovery steps without editing state files by hand.
 
+- `.github/workflows/tests.yml`: runs the full pytest suite on Python 3.12 for pushes and pull
+  requests, with read-only repository permissions and pip caching keyed to both requirements
+  files. Workflow YAML was parsed and its steps verified with PyYAML.
+- `docs/OPERATIONS.md`: deployment guidance (PAPER default, explicit TESTNET gate, no live
+  mode), operator checks through `/settings`, `/status`, `/report` and `/ping`, monitoring and
+  health expectations, market-data and exchange failure handling, links to
+  `artifacts/EXCHANGE_RECOVERY_RUNBOOK.md`, and a release/rollback checklist.
+- `README.md`: links the operations guide, documents the CI workflow, and adds the market-data
+  failure/no-retry/no-cache behavior.
+- PAPER remains the documented default; TESTNET remains explicit and isolated; live execution
+  remains unavailable.
+
 ## 6. Approval gate
 
-The owner-approved Phase 0 work is complete. Phase 1 and later phases have not been started
-and require explicit owner approval. No commits, pushes, credential requests, or live/testnet
-orders will be performed without explicit approval.
+The owner's continuation instruction authorized the owner-doable Phase 1, Phase 3 and Phase 4
+work recorded above. Phase 2 (controlled real TESTNET verification) remains under the explicit
+owner approval and credentials gate and was not performed. No commits, pushes, credential
+requests, live/testnet orders or state-file edits were performed by the later passes.

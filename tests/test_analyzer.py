@@ -1,5 +1,7 @@
 """Tests for market.analyzer.analyze_coin (network replaced by fixtures)."""
 
+from urllib.error import HTTPError
+
 import pytest
 
 import market.analyzer as analyzer
@@ -57,6 +59,37 @@ def test_fetch_failure_returns_placeholder(monkeypatch):
     assert result["trend"] == "Unknown"
     assert result["signal"] == "WAIT"
     assert result["confidence"] == 0
+
+
+def test_analysis_rate_limit_returns_placeholder_without_retry(monkeypatch):
+    calls = []
+
+    def rate_limited(url, timeout=None):
+        calls.append((url, timeout))
+        raise HTTPError(url, 429, "Too Many Requests", None, None)
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", rate_limited)
+
+    result = analyzer.analyze_coin("BTC")
+
+    assert result["signal"] == "WAIT"
+    assert result["confidence"] == 0
+    assert len(calls) == 1
+    assert calls[0][1] == 10
+
+
+def test_current_price_rate_limit_returns_none_without_retry(monkeypatch):
+    calls = []
+
+    def rate_limited(url, timeout=None):
+        calls.append((url, timeout))
+        raise HTTPError(url, 429, "Too Many Requests", None, None)
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", rate_limited)
+
+    assert analyzer.get_current_price("BTC") is None
+    assert len(calls) == 1
+    assert calls[0][1] == 10
 
 
 def test_insufficient_candles_returns_placeholder(monkeypatch):

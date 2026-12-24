@@ -49,7 +49,7 @@ from __future__ import annotations
 import json
 import time
 from decimal import Decimal
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, TypeVar
 from urllib.parse import urlsplit
 
 from trader.exchange.auth import BinanceCredentials, sign_params
@@ -102,6 +102,59 @@ _ORDER_NOT_FOUND_CODES = frozenset({-2011, -2013})
 
 _MAX_RECV_WINDOW_MS = 60_000
 
+_RecordT = TypeVar("_RecordT")
+
+
+def _parse_record(
+    payload: Any,
+    parser: Callable[[Mapping[str, Any]], _RecordT],
+    description: str,
+) -> _RecordT:
+    """Parse one exchange object, normalizing malformed data as transport errors."""
+    if not isinstance(payload, Mapping):
+        raise ExchangeTransportError(f"The testnet returned no {description}.")
+    try:
+        return parser(payload)
+    except (ExchangeAPIError, TypeError, ValueError) as exc:
+        raise ExchangeTransportError(
+            f"The testnet returned an unreadable {description}."
+        ) from exc
+
+
+def _parse_entries(
+    payload: Any,
+    parser: Callable[[Mapping[str, Any]], _RecordT],
+    description: str,
+) -> list[_RecordT]:
+    """Parse every entry in an exchange list, rejecting malformed entries."""
+    if not isinstance(payload, list):
+        raise ExchangeTransportError(f"The testnet returned no {description}.")
+    entries: list[_RecordT] = []
+    for entry in payload:
+        if not isinstance(entry, Mapping):
+            raise ExchangeTransportError(
+                f"The testnet returned an unreadable {description} entry."
+            )
+        try:
+            entries.append(parser(entry))
+        except (ExchangeAPIError, TypeError, ValueError) as exc:
+            raise ExchangeTransportError(
+                f"The testnet returned an unreadable {description} entry."
+            ) from exc
+    return entries
+
+
+def _positive_id(value: Any) -> int | None:
+    """Return a positive integer id from an exchange payload field."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
 
 def _assert_testnet_base_url(base_url: str) -> None:
     """Reject any base URL other than the Binance Futures testnet.
@@ -116,9 +169,16 @@ def _assert_testnet_base_url(base_url: str) -> None:
     parsed = urlsplit((base_url or "").strip())
     if not parsed.scheme or not parsed.hostname:
         raise ExchangeConfigurationError("The exchange base URL is malformed.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ExchangeConfigurationError(
+            "The exchange base URL is malformed."
+        ) from exc
     if (
         parsed.scheme != "https"
         or parsed.hostname.lower() != _TESTNET_HOST
+        or port is not None
         or parsed.username
         or parsed.password
         or parsed.path not in ("", "/")
@@ -283,7 +343,12 @@ class BinanceFuturesTestnetClient:
             raise ExchangeTransportError(
                 "The Binance Futures testnet returned no server time."
             )
-        return int(payload["serverTime"])
+        server_time = payload["serverTime"]
+        if isinstance(server_time, bool) or not isinstance(server_time, int):
+            raise ExchangeTransportError(
+                "The Binance Futures testnet returned an unreadable server time."
+            )
+        return server_time
 
     def get_price(self, symbol: str) -> Decimal:
         """Return the latest public price for a symbol.
@@ -335,9 +400,7 @@ class BinanceFuturesTestnetClient:
     def get_balances(self) -> list[BalanceInfo]:
         """Return every asset balance (signed, ``GET /fapi/v2/balance``)."""
         payload = self._request("GET", "/fapi/v2/balance", signed=True)
-        if not isinstance(payload, list):
-            raise ExchangeTransportError("The testnet returned no balance data.")
-        return [BalanceInfo.from_api(entry) for entry in payload if isinstance(entry, Mapping)]
+        return _parse_entries(payload, BalanceInfo.from_api, "balance data")
 
     def get_balance(self, asset: str = "USDT") -> BalanceInfo:
         """Return one asset balance.
@@ -358,7 +421,12 @@ class BinanceFuturesTestnetClient:
             raise ExchangeTransportError(
                 "The testnet returned no position-mode setting."
             )
-        return "HEDGE" if bool(payload["dualSidePosition"]) else "ONE_WAY"
+        dual_side_position = payload["dualSidePosition"]
+        if not isinstance(dual_side_position, bool):
+            raise ExchangeTransportError(
+                "The testnet returned an unreadable position-mode setting."
+            )
+        return "HEDGE" if dual_side_position else "ONE_WAY"
 
     def get_positions(self, symbol: str | None = None) -> list[PositionInfo]:
         """Return positions (signed, ``GET /fapi/v3/positionRisk``).
@@ -372,9 +440,7 @@ class BinanceFuturesTestnetClient:
         payload = self._request(
             "GET", "/fapi/v3/positionRisk", params, signed=True
         )
-        if not isinstance(payload, list):
-            raise ExchangeTransportError("The testnet returned no position data.")
-        return [PositionInfo.from_api(entry) for entry in payload if isinstance(entry, Mapping)]
+        return _parse_entries(payload, PositionInfo.from_api, "position data")
 
     # ------------------------------------------------------------------
     # Orders
@@ -432,7 +498,14 @@ class BinanceFuturesTestnetClient:
         data = dict(payload)
         data.setdefault("symbol", request.symbol)
         data.setdefault("clientOrderId", request.client_order_id)
-        return ExchangeOrder.from_api(data)
+        try:
+            return ExchangeOrder.from_api(data)
+        except (ExchangeAPIError, TypeError, ValueError) as exc:
+            raise OrderOutcomeUnknownError(
+                "The order response could not be read; reconcile by client "
+                "order id before any further submission.",
+                client_order_id=request.client_order_id,
+            ) from exc
 
     def submit_protective_order(
         self, request: ProtectiveOrderRequest
@@ -492,7 +565,14 @@ class BinanceFuturesTestnetClient:
         data.setdefault("orderType", request.order_type)
         data.setdefault("triggerPrice", request.stop_price)
         data.setdefault("closePosition", True)
-        return ExchangeOrder.from_algo_api(data)
+        try:
+            return ExchangeOrder.from_algo_api(data)
+        except (ExchangeAPIError, TypeError, ValueError) as exc:
+            raise OrderOutcomeUnknownError(
+                "The protective order response could not be read; reconcile "
+                "by client order id before any further submission.",
+                client_order_id=request.client_order_id,
+            ) from exc
 
     def cancel_order(
         self,
@@ -523,9 +603,7 @@ class BinanceFuturesTestnetClient:
         else:
             params["origClientOrderId"] = client_order_id
         payload = self._request("DELETE", "/fapi/v1/order", params, signed=True)
-        if not isinstance(payload, Mapping):
-            raise ExchangeTransportError("The testnet returned no order payload.")
-        return ExchangeOrder.from_api(payload)
+        return _parse_record(payload, ExchangeOrder.from_api, "order payload")
 
     def get_order(
         self,
@@ -556,9 +634,7 @@ class BinanceFuturesTestnetClient:
         else:
             params["origClientOrderId"] = client_order_id
         payload = self._request("GET", "/fapi/v1/order", params, signed=True)
-        if not isinstance(payload, Mapping):
-            raise ExchangeTransportError("The testnet returned no order payload.")
-        return ExchangeOrder.from_api(payload)
+        return _parse_record(payload, ExchangeOrder.from_api, "order payload")
 
     def get_all_orders(
         self, symbol: str, *, limit: int = 500
@@ -582,15 +658,9 @@ class BinanceFuturesTestnetClient:
         if limit:
             params["limit"] = int(limit)
         payload = self._request("GET", "/fapi/v1/allOrders", params, signed=True)
-        if not isinstance(payload, list):
-            raise ExchangeTransportError(
-                "The testnet returned no order history."
-            )
-        return [
-            ExchangeOrder.from_api(entry)
-            for entry in payload
-            if isinstance(entry, Mapping)
-        ]
+        return _parse_entries(
+            payload, ExchangeOrder.from_api, "order history"
+        )
 
     def cancel_all_open_orders(self, symbol: str) -> None:
         """Cancel every open order for a symbol.
@@ -620,9 +690,7 @@ class BinanceFuturesTestnetClient:
         if symbol:
             params["symbol"] = _clean_symbol(symbol)
         payload = self._request("GET", "/fapi/v1/openOrders", params, signed=True)
-        if not isinstance(payload, list):
-            raise ExchangeTransportError("The testnet returned no open orders.")
-        return [ExchangeOrder.from_api(entry) for entry in payload if isinstance(entry, Mapping)]
+        return _parse_entries(payload, ExchangeOrder.from_api, "open orders")
 
     # ------------------------------------------------------------------
     # Algo (conditional) orders
@@ -657,11 +725,9 @@ class BinanceFuturesTestnetClient:
         else:
             params["clientAlgoId"] = client_algo_id
         payload = self._request("GET", "/fapi/v1/algoOrder", params, signed=True)
-        if not isinstance(payload, Mapping):
-            raise ExchangeTransportError(
-                "The testnet returned no algo order payload."
-            )
-        return ExchangeOrder.from_algo_api(payload)
+        return _parse_record(
+            payload, ExchangeOrder.from_algo_api, "algo order payload"
+        )
 
     def get_open_protective_orders(
         self, symbol: str | None = None
@@ -677,15 +743,9 @@ class BinanceFuturesTestnetClient:
         payload = self._request(
             "GET", "/fapi/v1/openAlgoOrders", params, signed=True
         )
-        if not isinstance(payload, list):
-            raise ExchangeTransportError(
-                "The testnet returned no open algo orders."
-            )
-        return [
-            ExchangeOrder.from_algo_api(entry)
-            for entry in payload
-            if isinstance(entry, Mapping)
-        ]
+        return _parse_entries(
+            payload, ExchangeOrder.from_algo_api, "open algo orders"
+        )
 
     def get_all_protective_orders(
         self, symbol: str, *, limit: int = 500
@@ -710,15 +770,9 @@ class BinanceFuturesTestnetClient:
         payload = self._request(
             "GET", "/fapi/v1/allAlgoOrders", params, signed=True
         )
-        if not isinstance(payload, list):
-            raise ExchangeTransportError(
-                "The testnet returned no algo order history."
-            )
-        return [
-            ExchangeOrder.from_algo_api(entry)
-            for entry in payload
-            if isinstance(entry, Mapping)
-        ]
+        return _parse_entries(
+            payload, ExchangeOrder.from_algo_api, "algo order history"
+        )
 
     def cancel_protective_order(
         self,
@@ -750,6 +804,14 @@ class BinanceFuturesTestnetClient:
         """
         if (algo_id is None) == (client_algo_id is None):
             raise ValueError("Supply exactly one of algo_id or client_algo_id.")
+        if algo_id is not None and (
+            isinstance(algo_id, bool) or int(algo_id) <= 0
+        ):
+            raise ValueError("algo_id must be a positive integer.")
+        if client_algo_id is not None and (
+            not isinstance(client_algo_id, str) or not client_algo_id.strip()
+        ):
+            raise ValueError("client_algo_id must be a non-empty string.")
         params: dict[str, object] = {}
         if algo_id is not None:
             params["algoId"] = int(algo_id)
@@ -758,26 +820,44 @@ class BinanceFuturesTestnetClient:
         payload = self._request(
             "DELETE", "/fapi/v1/algoOrder", params, signed=True
         )
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or not payload:
             raise ExchangeTransportError(
                 "The testnet returned no algo cancellation payload."
             )
         code = payload.get("code")
-        if code is not None and str(code).strip() not in {"0", "200"}:
+        code_text = str(code).strip() if code is not None else None
+        if code is not None and code_text not in {"0", "200"}:
             raise ExchangeAPIError(
                 "The testnet did not confirm the algo cancellation "
                 f"(code {code!r})."
             )
-        confirmed_id = payload.get("algoId", algo_id)
-        try:
-            order_id = int(confirmed_id)
-        except (TypeError, ValueError):
-            order_id = 0
+        raw_order_id = payload.get("algoId")
+        confirmed_id = _positive_id(raw_order_id)
+        if raw_order_id is not None and confirmed_id is None:
+            raise ExchangeTransportError(
+                "The testnet returned an unreadable algo cancellation id."
+            )
+        raw_client_id = payload.get("clientAlgoId")
+        confirmed_client_id: str | None = None
+        if raw_client_id is not None:
+            if not isinstance(raw_client_id, str):
+                raise ExchangeTransportError(
+                    "The testnet returned an unreadable algo client id."
+                )
+            if raw_client_id.strip():
+                confirmed_client_id = raw_client_id
+        if algo_id is not None:
+            if confirmed_id != int(algo_id):
+                raise ExchangeTransportError(
+                    "The testnet did not positively confirm the algo cancellation."
+                )
+        elif confirmed_client_id != client_algo_id:
+            raise ExchangeTransportError(
+                "The testnet did not positively confirm the algo cancellation."
+            )
         return ExchangeOrder(
-            order_id=order_id,
-            client_order_id=str(
-                payload.get("clientAlgoId") or client_algo_id or ""
-            ),
+            order_id=confirmed_id or 0,
+            client_order_id=confirmed_client_id or client_algo_id or "",
             symbol=_clean_symbol(symbol),
             side="",
             position_side="BOTH",
@@ -808,9 +888,7 @@ class BinanceFuturesTestnetClient:
         if order_id is not None:
             params["orderId"] = int(order_id)
         payload = self._request("GET", "/fapi/v1/userTrades", params, signed=True)
-        if not isinstance(payload, list):
-            raise ExchangeTransportError("The testnet returned no fills.")
-        return [OrderFill.from_api(entry) for entry in payload if isinstance(entry, Mapping)]
+        return _parse_entries(payload, OrderFill.from_api, "fills")
 
     def verify_fill(
         self,

@@ -22,6 +22,7 @@ from trader.exchange.errors import (
     ExchangeConfigurationError,
     ExchangeRateLimitError,
     ExchangeTimeoutError,
+    ExchangeTransportError,
     LiveExecutionForbiddenError,
     OrderOutcomeUnknownError,
     OrderRejectedError,
@@ -139,6 +140,14 @@ def test_client_refuses_the_live_binance_endpoint() -> None:
     with pytest.raises(LiveExecutionForbiddenError):
         BinanceFuturesTestnetClient(
             CREDS, base_url="https://testnet.binancefuture.com/../fapi"
+        )
+    with pytest.raises(LiveExecutionForbiddenError):
+        BinanceFuturesTestnetClient(
+            CREDS, base_url="https://testnet.binancefuture.com:8443"
+        )
+    with pytest.raises(ExchangeConfigurationError):
+        BinanceFuturesTestnetClient(
+            CREDS, base_url="https://testnet.binancefuture.com:notaport"
         )
 
 
@@ -413,3 +422,86 @@ def test_position_mode_and_positions_are_read() -> None:
     assert positions[0].position_side == "LONG"
     assert positions[0].position_amt == Decimal("0.5")
     assert transport.calls[1].url.endswith("/fapi/v3/positionRisk")
+
+
+def test_malformed_position_mode_is_rejected() -> None:
+    client, _ = _client([_response({"dualSidePosition": "false"})])
+    with pytest.raises(ExchangeTransportError, match="unreadable position-mode"):
+        client.get_position_mode()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _filled_order(orderId={"bad": 1}),
+        _filled_order(origQty="not-a-number"),
+    ],
+)
+def test_malformed_successful_market_order_is_an_unknown_outcome(payload):
+    client, transport = _client([_response(payload)])
+    with pytest.raises(OrderOutcomeUnknownError) as excinfo:
+        client.submit_market_order(
+            MarketOrderRequest(
+                symbol="BTCUSDT",
+                side="BUY",
+                quantity="0.002",
+                client_order_id="MTB-MALFORMED-FILL",
+            )
+        )
+    assert excinfo.value.client_order_id == "MTB-MALFORMED-FILL"
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"algoId": {"bad": 1}, "algoStatus": "NEW"},
+        {"algoId": 10, "algoStatus": "NEW", "triggerPrice": "not-a-number"},
+    ],
+)
+def test_malformed_successful_protective_order_is_an_unknown_outcome(payload):
+    from trader.exchange.models import ProtectiveOrderRequest
+
+    client, transport = _client([_response(payload)])
+    with pytest.raises(OrderOutcomeUnknownError) as excinfo:
+        client.submit_protective_order(
+            ProtectiveOrderRequest(
+                symbol="BTCUSDT",
+                order_type="STOP_MARKET",
+                side="SELL",
+                stop_price="98",
+                client_order_id="MTB-SL-MALFORMED",
+            )
+        )
+    assert excinfo.value.client_order_id == "MTB-SL-MALFORMED"
+    assert len(transport.calls) == 1
+
+
+def test_malformed_order_lookup_is_a_transport_error() -> None:
+    client, _ = _client([_response({"orderId": {"bad": 1}})])
+    with pytest.raises(ExchangeTransportError, match="unreadable order payload"):
+        client.get_order("BTCUSDT", order_id=1)
+
+
+def test_malformed_algo_lookup_is_a_transport_error() -> None:
+    client, _ = _client([_response({"algoId": "not-an-integer"})])
+    with pytest.raises(ExchangeTransportError, match="unreadable algo order"):
+        client.get_protective_order(algo_id=1)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda client: client.get_balances(),
+        lambda client: client.get_positions(),
+        lambda client: client.get_open_orders(),
+        lambda client: client.get_all_orders("BTCUSDT"),
+        lambda client: client.get_open_protective_orders(),
+        lambda client: client.get_all_protective_orders("BTCUSDT"),
+        lambda client: client.get_fills("BTCUSDT"),
+    ],
+)
+def test_malformed_list_entries_are_rejected_not_skipped(operation) -> None:
+    client, _ = _client([_response([None])])
+    with pytest.raises(ExchangeTransportError, match="unreadable"):
+        operation(client)

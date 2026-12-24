@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Any, Mapping
 
 #: Resting statuses that count as an accepted protective order.
@@ -145,7 +146,15 @@ class ProtectiveOrders:
             raise ValueError(
                 f"Unknown protection status {raw_status!r}."
             ) from None
-        notes = data.get("notes") or []
+        notes = data.get("notes")
+        if notes is None:
+            notes = []
+        if not isinstance(notes, list) or not all(
+            isinstance(note, str) for note in notes
+        ):
+            raise ValueError(
+                "Protective-order notes must be a list of strings."
+            )
         return cls(
             stop_client_order_id=_optional_str(data.get("stop_client_order_id")),
             stop_order_id=_optional_int(data.get("stop_order_id")),
@@ -156,36 +165,39 @@ class ProtectiveOrders:
             status=status,
             stop_price=_optional_float(data.get("stop_price")),
             take_profit_price=_optional_float(data.get("take_profit_price")),
-            notes=[str(note) for note in notes] if isinstance(notes, list) else [],
+            notes=list(notes),
         )
 
 
 def _optional_str(value: Any) -> str | None:
-    """Return a non-empty string, or None."""
-    if isinstance(value, str) and value:
-        return value
-    return None
+    """Return a non-empty string, or None when the field is absent."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected a non-empty string or null")
+    return value
 
 
 def _optional_int(value: Any) -> int | None:
-    """Return an int, or None when the value is not a usable integer."""
-    if isinstance(value, bool) or value is None:
+    """Return a positive integer, or None when the field is absent."""
+    if value is None:
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("expected a positive integer or null")
+    return value
 
 
 def _optional_float(value: Any) -> float | None:
-    """Return a finite float, or None when the value is unusable."""
-    if isinstance(value, bool) or value is None:
+    """Return a finite number, or None when the field is absent."""
+    if value is None:
         return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed == parsed and parsed not in (float("inf"), float("-inf")) else None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise ValueError("expected a finite number or null")
+    return float(value)
 
 
 def protection_label(order: Any) -> str:
