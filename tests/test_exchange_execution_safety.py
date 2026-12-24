@@ -37,7 +37,7 @@ from trader.exchange.errors import (
     OrderRejectedError,
 )
 from trader.exchange.protection import ProtectionStatus, protection_label
-from trader.exchange.state import ExchangeStateStore
+from trader.exchange.state import ExchangeStateSnapshot, ExchangeStateStore
 from trader.exchange.transport import HttpResponse
 from trader.paper.order import PaperOrderSide, PaperOrderStatus
 from trader.trade import Trade
@@ -681,6 +681,31 @@ def test_unreadable_state_file_blocks_startup(tmp_path):
 
     with pytest.raises(ExchangeStateError):
         BinanceFuturesTestnetBackend(client, state_store=ExchangeStateStore(state_path))
+
+
+def test_missing_state_file_loads_as_an_empty_first_run(tmp_path):
+    store = ExchangeStateStore(tmp_path / "exchange_state.json")
+
+    assert store.load() == ExchangeStateSnapshot()
+
+
+@pytest.mark.parametrize("raw", ["", "  \n\t"])
+def test_empty_state_file_is_rejected(tmp_path, raw):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(raw, encoding="utf-8")
+
+    with pytest.raises(ExchangeStateError, match="is empty"):
+        ExchangeStateStore(state_path).load()
+
+
+def test_state_file_without_version_is_rejected(tmp_path):
+    state_path = tmp_path / "exchange_state.json"
+    state_path.write_text(
+        json.dumps({"submissions": {"client-1": "SUBMITTED"}}), encoding="utf-8"
+    )
+
+    with pytest.raises(ExchangeStateError, match="has no version"):
+        ExchangeStateStore(state_path).load()
 
 
 def test_unknown_submission_is_adopted_at_startup(tmp_path):

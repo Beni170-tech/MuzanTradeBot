@@ -10,10 +10,10 @@ The store is deliberately fail-closed:
 
 - A missing file means "this account has no exchange history yet", which is
   safe for a first run.
-- A file that exists but cannot be parsed, or that contains an invalid
-  record, raises :class:`ExchangeStateError`. It is never replaced with an
-  empty record, because doing so would forget an outstanding order and allow
-  a duplicate submission.
+- A file that exists but is empty, cannot be parsed, lacks a version, or
+  contains an invalid record, raises :class:`ExchangeStateError`. It is never
+  replaced with an empty record, because doing so would forget an outstanding
+  order and allow a duplicate submission.
 
 Writes are atomic: a temporary file in the same directory is flushed and
 fsynced, then moved into place, and the directory is fsynced so the rename
@@ -130,13 +130,15 @@ class ExchangeStateStore:
     def load(self) -> ExchangeStateSnapshot:
         """Read the persisted state.
 
-        A missing file yields an empty snapshot (first run). Any other
-        problem raises, so a corrupt record can never be silently mistaken
+        A missing file yields an empty snapshot (first run). An existing
+        file that is empty, malformed, missing a version, or otherwise
+        invalid raises, so a corrupt record can never be silently mistaken
         for "nothing was ever submitted".
 
         Raises:
-            ExchangeStateError: When the file is unreadable, malformed, of
-                an unsupported version, or contains an invalid record.
+            ExchangeStateError: When the file is unreadable, empty,
+                malformed, missing a version, of an unsupported version, or
+                contains an invalid record.
         """
         if not self._path.exists():
             return ExchangeStateSnapshot()
@@ -148,8 +150,13 @@ class ExchangeStateStore:
                 f"The exchange state file {self._path} could not be read."
             ) from exc
 
+        if not raw.strip():
+            raise ExchangeStateError(
+                f"The exchange state file {self._path} is empty."
+            )
+
         try:
-            data = json.loads(raw) if raw.strip() else {}
+            data = json.loads(raw)
         except ValueError as exc:
             raise ExchangeStateError(
                 f"The exchange state file {self._path} is not valid JSON."
@@ -160,7 +167,12 @@ class ExchangeStateStore:
                 f"The exchange state file {self._path} is not a JSON object."
             )
 
-        version = data.get("version", STATE_VERSION)
+        if "version" not in data:
+            raise ExchangeStateError(
+                f"The exchange state file {self._path} has no version; "
+                f"expected {STATE_VERSION}."
+            )
+        version = data["version"]
         if version != STATE_VERSION:
             raise ExchangeStateError(
                 f"The exchange state file {self._path} has unsupported "
